@@ -513,11 +513,14 @@ gst_vtdec_ensure_output_loop (GstVtdec * vtdec)
   return gst_task_resume (task);
 }
 
+/* Start flushing when requested; otherwise preserve the existing state. */
 static void
-gst_vtdec_pause_output_loop (GstVtdec * vtdec)
+gst_vtdec_pause_output_loop (GstVtdec * vtdec, gboolean flush)
 {
   g_mutex_lock (&vtdec->queue_mutex);
   vtdec->pause_task = TRUE;
+  if (flush)
+    vtdec->is_flushing = TRUE;
   g_cond_signal (&vtdec->queue_cond);
   g_mutex_unlock (&vtdec->queue_mutex);
 
@@ -1006,8 +1009,10 @@ gst_vtdec_change_state (GstElement * element, GstStateChange transition)
   GstVtdec *self = GST_VTDEC (element);
 
   if (transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
+    /* PAUSED->READY ends streaming. Set flushing before pausing output so
+     * input queue waiters can exit before pad deactivation waits for them. */
     GST_DEBUG_OBJECT (self, "pausing output loop on PAUSED->READY");
-    gst_vtdec_pause_output_loop (self);
+    gst_vtdec_pause_output_loop (self, TRUE);
   }
 
   return GST_ELEMENT_CLASS (gst_vtdec_parent_class)->change_state (element,
@@ -1858,7 +1863,7 @@ gst_vtdec_drain_decoder (GstVideoDecoder * decoder, gboolean flush)
   }
 
   /* This will only pause after all frames are out because is_flushing/is_draining=TRUE */
-  gst_vtdec_pause_output_loop (vtdec);
+  gst_vtdec_pause_output_loop (vtdec, FALSE);
   GST_VIDEO_DECODER_STREAM_LOCK (vtdec);
 
   g_mutex_lock (&vtdec->queue_mutex);
