@@ -2148,6 +2148,33 @@ gst_ffmpegviddec_video_frame (GstFFMpegVidDec * ffmpegdec,
   if (G_UNLIKELY (*ret != GST_FLOW_OK))
     goto no_output;
 
+  /* H.264/H.265 reference pictures are read-only after output. Keeping the
+   * write map forces a full image copy when metadata is updated (e.g. A53 CC
+   * or downstream meta additions). Only remap when libav still holds another
+   * reference beyond ffmpegdec->picture. */
+  if (out_dframe && out_dframe->mapped &&
+      out_dframe->vframe.buffer == output_frame->output_buffer &&
+      ffmpegdec->picture->buf[0] &&
+      av_buffer_get_ref_count (ffmpegdec->picture->buf[0]) > 1 &&
+      (ffmpegdec->context->codec_id == AV_CODEC_ID_H264 ||
+          ffmpegdec->context->codec_id == AV_CODEC_ID_HEVC) &&
+      gst_buffer_n_memory (out_dframe->vframe.buffer) == 1 &&
+      gst_memory_is_type (gst_buffer_peek_memory (out_dframe->vframe.buffer, 0),
+          GST_ALLOCATOR_SYSMEM)) {
+    GstBuffer *buffer = gst_buffer_ref (out_dframe->vframe.buffer);
+    GstVideoInfo info = out_dframe->vframe.info;
+#ifndef G_DISABLE_ASSERT
+    gpointer pixels = GST_VIDEO_FRAME_PLANE_DATA (&out_dframe->vframe, 0);
+#endif
+
+    gst_video_frame_unmap (&out_dframe->vframe);
+    out_dframe->mapped = gst_video_frame_map (&out_dframe->vframe, &info,
+        buffer, GST_MAP_READ);
+    gst_buffer_unref (buffer);
+    g_assert (out_dframe->mapped);
+    g_assert (pixels == GST_VIDEO_FRAME_PLANE_DATA (&out_dframe->vframe, 0));
+  }
+
   /* Mark corrupted frames as corrupted */
   if (ffmpegdec->picture->flags & AV_FRAME_FLAG_CORRUPT)
     GST_BUFFER_FLAG_SET (output_frame->output_buffer,
@@ -2245,8 +2272,8 @@ gst_ffmpegviddec_video_frame (GstFFMpegVidDec * ffmpegdec,
     gst_video_decoder_have_last_subframe (GST_VIDEO_DECODER (ffmpegdec),
         output_frame);
 
-  /* FIXME: Ideally we would remap the buffer read-only now before pushing but
-   * libav might still have a reference to it!
+  /* FIXME: Ideally we would remap the buffer read-only for all codecs before
+   * pushing, but libav might still write to it for other codecs.
    */
   if (GST_BUFFER_FLAG_IS_SET (output_frame->input_buffer,
           GST_VIDEO_BUFFER_FLAG_ONEFIELD)) {
