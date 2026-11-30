@@ -59,6 +59,7 @@
 #include "gstcudaipcsrc.h"
 #include "gstnvcodecutils.h"
 #include "gstcudacompositor.h"
+#include "gstcudaoverlaycompositor.h"
 
 #include <glib/gi18n-lib.h>
 
@@ -956,6 +957,8 @@ plugin_init (GstPlugin * plugin)
         GST_TYPE_CUDA_CONVERT_SCALE);
     gst_element_register (plugin, "cudacompositor", GST_RANK_NONE,
         GST_TYPE_CUDA_COMPOSITOR);
+    gst_element_register (plugin, "cudaoverlaycompositor", GST_RANK_NONE,
+        GST_TYPE_CUDA_OVERLAY_COMPOSITOR);
   }
   gst_element_register (plugin,
       "cudaipcsink", GST_RANK_NONE, GST_TYPE_CUDA_IPC_SINK);

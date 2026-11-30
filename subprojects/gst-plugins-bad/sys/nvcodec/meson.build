@@ -10,6 +10,7 @@ nvcodec_sources = [
   'gstcudakernel.c',
   'gstcudakernellanczos.cpp',
   'gstcudamemorycopy.c',
+  'gstcudaoverlaycompositor.c',
   'gstnvcodecutils.cpp',
   'plugin.c'
 ]
