@@ -1000,6 +1000,20 @@ gst_cuda_buffer_copy_internal (GstBuffer * dst_buf,
     return FALSE;
   }
 
+  /* Mapping src_buf above may have queued an async upload on src's own stream
+   * (or upstream may have left pending work on it). Sync src before copying on
+   * a different stream. */
+  if (src_type == GST_CUDA_BUFFER_COPY_CUDA) {
+    GstMemory *src_mem = gst_buffer_peek_memory (src_buf, 0);
+    if (gst_is_cuda_memory (src_mem)) {
+      GstCudaMemory *src_cmem = GST_CUDA_MEMORY_CAST (src_mem);
+      CUstream src_stream =
+          gst_cuda_stream_get_handle (gst_cuda_memory_get_stream (src_cmem));
+      if (src_stream != stream)
+        gst_cuda_memory_sync (src_cmem);
+    }
+  }
+
   if (!gst_cuda_context_push (context)) {
     GST_ERROR_OBJECT (context, "Failed to push our context");
     goto unmap_and_out;
