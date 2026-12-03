@@ -1,7 +1,7 @@
-From 143b454788dd40ec4902341e453c62ccf7131a5e Mon Sep 17 00:00:00 2001
+From 9efa986704e4852eac8e093df5ebeafdf719f0cd Mon Sep 17 00:00:00 2001
 From: Seungha Yang <seungha@centricular.com>
 Date: Tue, 1 Dec 2026 17:18:31 +0900
-Subject: [PATCH] h264: Add the h264 plugin and h264corrector element
+Subject: [PATCH 2/5] h264: Add the h264 plugin and h264corrector element
 
 The new element corrects malformed H.264 streams and provides a dedicated
 place for vendor-specific fixes outside generic depayloaders and parsers.
@@ -31,10 +31,10 @@ It currently strips B2 trailers appended by ACTi cameras.
  create mode 100644 video/h264/tests/corrector.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 703ff08a..e5e8dcb0 100644
+index d2764d9cf..b39bc453c 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -5439,6 +5439,17 @@ dependencies = [
+@@ -5426,6 +5426,17 @@ dependencies = [
   "windows-sys 0.61.2",
  ]
  
@@ -53,10 +53,10 @@ index 703ff08a..e5e8dcb0 100644
  name = "gst-plugin-hlsmultivariantsink"
  version = "0.16.0-alpha"
 diff --git a/Cargo.toml b/Cargo.toml
-index 7cec5b3e..8a777b4b 100644
+index be53deca2..374ab4564 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -81,6 +81,7 @@ members = [
+@@ -79,6 +79,7 @@ members = [
      "video/ffv1",
      "video/gif",
      "video/gtk4",
@@ -64,7 +64,7 @@ index 7cec5b3e..8a777b4b 100644
      "video/hsv",
      "video/image",
      "video/overlaycompositor",
-@@ -155,6 +156,7 @@ default-members = [
+@@ -152,6 +153,7 @@ default-members = [
      "video/dsc",
      "video/ffv1",
      "video/gif",
@@ -73,10 +73,10 @@ index 7cec5b3e..8a777b4b 100644
      "video/image",
      "video/overlaycompositor",
 diff --git a/README.md b/README.md
-index e3293321..78439d0b 100644
+index b468a1987..63fbdb310 100644
 --- a/README.md
 +++ b/README.md
-@@ -503,6 +503,9 @@ You will find the following plugins in this repository:
+@@ -492,6 +492,9 @@ You will find the following plugins in this repository:
      - `gtk4`: A [GTK4](https://www.gtk.org) video sink that provides a `GdkPaintable` for UI integration.
        - `gtk4paintablesink`: A GTK 4 Paintable sink.
  
@@ -87,10 +87,10 @@ index e3293321..78439d0b 100644
        - `hsvdetector`: Mark pixels that are close to a configured color in HSV format.
        - `hsvfilter`: Apply various transformations in the HSV colorspace.
 diff --git a/docs/plugins/gst_plugins_cache.json b/docs/plugins/gst_plugins_cache.json
-index ae9cc2f7..baa91185 100644
+index c191ce23c..dbe4d5bf4 100644
 --- a/docs/plugins/gst_plugins_cache.json
 +++ b/docs/plugins/gst_plugins_cache.json
-@@ -5668,6 +5668,44 @@
+@@ -5630,6 +5630,44 @@
          "tracers": {},
          "url": "https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs"
      },
@@ -136,10 +136,10 @@ index ae9cc2f7..baa91185 100644
          "description": "GStreamer HLS (HTTP Live Streaming) multi-variant sink Plugin",
          "elements": {
 diff --git a/meson.build b/meson.build
-index 062f9d95..d0404afe 100644
+index f4a7b843d..ea4d09925 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -196,6 +196,7 @@ plugins = {
+@@ -191,6 +191,7 @@ plugins = {
    },
    # gtk4 is re added below
    'gtk4': {},
@@ -148,10 +148,10 @@ index 062f9d95..d0404afe 100644
    'imagers': {'library': 'libgstimagers'},
    'pcap': {'library': 'libgstpcap'},
 diff --git a/meson_options.txt b/meson_options.txt
-index c495ce93..76b34c7a 100644
+index dc768f832..b6f45f1dc 100644
 --- a/meson_options.txt
 +++ b/meson_options.txt
-@@ -87,6 +87,7 @@ option('dsc', type: 'feature', value: 'auto', description: 'Build dsc plugin')
+@@ -85,6 +85,7 @@ option('dsc', type: 'feature', value: 'auto', description: 'Build dsc plugin')
  option('ffv1', type: 'feature', value: 'auto', description: 'Build ffv1 plugin')
  option('gif', type: 'feature', value: 'auto', description: 'Build gif plugin')
  option('gtk4', type: 'feature', value: 'auto', description: 'Build GTK4 plugin')
@@ -161,7 +161,7 @@ index c495ce93..76b34c7a 100644
  option('overlaycompositor', type: 'feature', value: 'auto', description: 'Build overlaycompositor plugin')
 diff --git a/video/h264/Cargo.toml b/video/h264/Cargo.toml
 new file mode 100644
-index 00000000..eb6aab87
+index 000000000..eb6aab873
 --- /dev/null
 +++ b/video/h264/Cargo.toml
 @@ -0,0 +1,44 @@
@@ -211,7 +211,7 @@ index 00000000..eb6aab87
 +requires_private = "gstreamer-1.0, gstreamer-base-1.0, gobject-2.0, glib-2.0"
 diff --git a/video/h264/LICENSE-MPL-2.0 b/video/h264/LICENSE-MPL-2.0
 new file mode 100644
-index 00000000..14e2f777
+index 000000000..14e2f777f
 --- /dev/null
 +++ b/video/h264/LICENSE-MPL-2.0
 @@ -0,0 +1,373 @@
@@ -590,7 +590,7 @@ index 00000000..14e2f777
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/video/h264/build.rs b/video/h264/build.rs
 new file mode 100644
-index 00000000..cda12e57
+index 000000000..cda12e57e
 --- /dev/null
 +++ b/video/h264/build.rs
 @@ -0,0 +1,3 @@
@@ -599,7 +599,7 @@ index 00000000..cda12e57
 +}
 diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
 new file mode 100644
-index 00000000..d9f35e3d
+index 000000000..d9f35e3d4
 --- /dev/null
 +++ b/video/h264/src/corrector/imp.rs
 @@ -0,0 +1,326 @@
@@ -931,7 +931,7 @@ index 00000000..d9f35e3d
 +}
 diff --git a/video/h264/src/corrector/mod.rs b/video/h264/src/corrector/mod.rs
 new file mode 100644
-index 00000000..60ba8ef2
+index 000000000..60ba8ef28
 --- /dev/null
 +++ b/video/h264/src/corrector/mod.rs
 @@ -0,0 +1,38 @@
@@ -975,7 +975,7 @@ index 00000000..60ba8ef2
 +}
 diff --git a/video/h264/src/lib.rs b/video/h264/src/lib.rs
 new file mode 100644
-index 00000000..eae969f4
+index 000000000..eae969f47
 --- /dev/null
 +++ b/video/h264/src/lib.rs
 @@ -0,0 +1,33 @@
@@ -1014,7 +1014,7 @@ index 00000000..eae969f4
 +);
 diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
 new file mode 100644
-index 00000000..1b913f94
+index 000000000..1b913f94d
 --- /dev/null
 +++ b/video/h264/tests/corrector.rs
 @@ -0,0 +1,190 @@
@@ -1208,6 +1208,3 @@ index 00000000..1b913f94
 +        }
 +    }
 +}
--- 
-2.50.1 (Apple Git-155)
-

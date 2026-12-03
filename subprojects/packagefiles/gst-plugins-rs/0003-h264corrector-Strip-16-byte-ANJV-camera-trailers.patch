@@ -1,0 +1,576 @@
+From 59118950db39cfbee59a5273cc1ced610a776f1c Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Thu, 3 Dec 2026 13:39:09 +0530
+Subject: [PATCH 3/5] h264corrector: Strip 16-byte ANJV camera trailers
+
+ANJV / AC400L IP cameras append a 16-byte proprietary trailer to every
+VCL NAL unit (IDR and non-IDR slices):
+
+  [0..4]   magic: 0x1a2b3c4d (little-endian: 4d 3c 2b 1a)
+  [4..8]   measured framerate (u32 LE, upper 3 bytes zero)
+  [8..12]  monotonic frame counter (u32 LE)
+  [12..16] last IDR frame counter (u32 LE)
+
+Because the trailer is not emulation-prevention escaped, whenever the
+low byte of the frame counter is 0x01 (every 256 frames), bytes 5..9
+form a literal Annex-B start code (00 00 00 01) followed by the second
+byte of the frame counter as a bogus NAL unit header. When that byte
+matches SPS (0x27/0x47), Subset SPS (0x4f), or PPS (0x48), downstream
+h264parse parses bogus parameter sets (e.g. 16x32 caps) or fails PPS
+parsing and drops frames.
+
+Detect and strip these 16-byte trailers in both byte-stream (nal and au)
+and avc/avc3 modes, skipping any false start codes embedded inside the
+trailer and handling trailing zero bytes before 3-byte or 4-byte start
+codes.
+---
+ video/h264/src/corrector/imp.rs | 293 ++++++++++++++++++++++++--------
+ video/h264/src/corrector/mod.rs |   2 +-
+ video/h264/tests/corrector.rs   | 152 +++++++++++++++++
+ 3 files changed, 372 insertions(+), 75 deletions(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index d9f35e3d4..2a8d5aa62 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -22,10 +22,13 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
+ 
+ const START_CODE: [u8; 3] = [0, 0, 1];
+ const B2_TRAILER_SIZE: usize = 44;
++const ANJV_TRAILER_SIZE: usize = 16;
++const ANJV_MAGIC: [u8; 4] = [0x4d, 0x3c, 0x2b, 0x1a];
++const ANJV_MAX_GOP_OFFSET: u32 = 4096;
+ 
+ #[derive(Default)]
+ pub struct H264Corrector {
+-    acti_b2: AtomicRefCell<ActiB2>,
++    stream_format: AtomicRefCell<StreamFormat>,
+ }
+ 
+ #[derive(Clone, Copy, Default)]
+@@ -37,12 +40,23 @@ enum StreamFormat {
+     },
+ }
+ 
+-#[derive(Clone, Copy, Default)]
+-struct ActiB2 {
+-    stream_format: StreamFormat,
++#[derive(Clone, Copy)]
++enum TrailerKind {
++    ActiB2,
++    Anjv,
++}
++
++impl TrailerKind {
++    fn as_str(self) -> &'static str {
++        match self {
++            Self::ActiB2 => "ACTi B2",
++            Self::Anjv => "ANJV",
++        }
++    }
+ }
+ 
+ struct Trailer {
++    kind: TrailerKind,
+     range: Range<usize>,
+     avc_length: Option<(Range<usize>, u32)>,
+ }
+@@ -151,7 +165,7 @@ impl BaseTransformImpl for H264Corrector {
+             _ => return Err(gst::loggable_error!(CAT, "Unsupported H.264 stream format")),
+         };
+ 
+-        *self.acti_b2.borrow_mut() = ActiB2 { stream_format };
++        *self.stream_format.borrow_mut() = stream_format;
+ 
+         Ok(())
+     }
+@@ -160,10 +174,10 @@ impl BaseTransformImpl for H264Corrector {
+         &self,
+         buffer: &mut gst::BufferRef,
+     ) -> Result<gst::FlowSuccess, gst::FlowError> {
+-        let acti_b2 = *self.acti_b2.borrow();
++        let stream_format = *self.stream_format.borrow();
+         let trailers = {
+             let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+-            let Some(trailers) = acti_b2.find_trailers(map.as_slice()) else {
++            let Some(trailers) = find_trailers(stream_format, map.as_slice()) else {
+                 return Ok(gst::FlowSuccess::Ok);
+             };
+             trailers
+@@ -175,7 +189,8 @@ impl BaseTransformImpl for H264Corrector {
+                 gst::debug!(
+                     CAT,
+                     imp = self,
+-                    "Found a single ACTi B2 trailer at the end of the buffer"
++                    "Found a single {} trailer at the end of the buffer",
++                    trailer.kind.as_str()
+                 );
+                 buffer.set_size(trailer.range.start);
+                 return Ok(gst::FlowSuccess::Ok);
+@@ -189,7 +204,10 @@ impl BaseTransformImpl for H264Corrector {
+             let mut read_offset = 0;
+             let mut write_offset = 0;
+ 
+-            for Trailer { range, avc_length } in trailers {
++            for Trailer {
++                range, avc_length, ..
++            } in trailers
++            {
+                 // Rewrite the AVC length before moving the bytes that include it.
+                 if let Some((prefix, nal_size)) = avc_length {
+                     let length_bytes = nal_size.to_be_bytes();
+@@ -217,89 +235,216 @@ impl BaseTransformImpl for H264Corrector {
+     }
+ }
+ 
+-impl ActiB2 {
+-    fn find_trailers(&self, data: &[u8]) -> Option<Vec<Trailer>> {
+-        match self.stream_format {
+-            StreamFormat::ByteStream => Some(Self::find_byte_stream_trailers(data)),
+-            StreamFormat::Avc { length_size } => Self::find_avc_trailers(data, length_size),
+-        }
++fn find_trailers(stream_format: StreamFormat, data: &[u8]) -> Option<Vec<Trailer>> {
++    match stream_format {
++        StreamFormat::ByteStream => Some(find_byte_stream_trailers(data)),
++        StreamFormat::Avc { length_size } => find_avc_trailers(data, length_size),
+     }
++}
++
++fn matches_acti_b2(data: &[u8]) -> bool {
++    debug_assert_eq!(data.len(), B2_TRAILER_SIZE);
++
++    // Check the B2 header marker.
++    data.starts_with(&[0, 0, 1, 0xb2])
++        // Accept H.264 (0x05) and other video types for mislabeled trailers.
++        && matches!(data[4], 0x01 | 0x04 | 0x05)
++        // Only handle the 44-byte trailer without an extension.
++        && data[6] == 0
++}
+ 
+-    fn matches(data: &[u8]) -> bool {
+-        debug_assert_eq!(data.len(), B2_TRAILER_SIZE);
++// 16-byte proprietary trailer appended to VCL NAL units by ANJV / AC400L IP cameras:
++//   [0..4]   magic: 0x1a2b3c4d (little-endian: 4d 3c 2b 1a)
++//   [4..8]   framerate (u32 LE, upper 3 bytes zero; combines with frame_count's
++//            low byte 0x01 every 256 frames to form a false 00 00 00 01 start code)
++//   [8..12]  monotonic frame counter (u32 LE)
++//   [12..16] last IDR frame counter (u32 LE)
++fn matches_anjv(data: &[u8]) -> bool {
++    debug_assert_eq!(data.len(), ANJV_TRAILER_SIZE);
++
++    if !data.starts_with(&ANJV_MAGIC) {
++        return false;
++    }
+ 
+-        // Check the B2 header marker.
+-        data.starts_with(&[0, 0, 1, 0xb2])
+-            // Accept H.264 (0x05) and other video types for mislabeled trailers.
+-            && matches!(data[4], 0x01 | 0x04 | 0x05)
+-            // Only handle the 44-byte trailer without an extension.
+-            && data[6] == 0
++    // Framerate field fits in a single byte (upper 3 bytes are zero).
++    if data[5..8] != [0, 0, 0] {
++        return false;
+     }
+ 
+-    fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+-        let mut ranges = Vec::new();
+-        let mut offset = 0;
+-        let mut previous_nal_header = None;
++    let frame_count = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
++    let last_idr_count = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
++    frame_count.wrapping_sub(last_idr_count) <= ANJV_MAX_GOP_OFFSET
++}
+ 
+-        while let Some(start) = data[offset..]
+-            .windows(START_CODE.len())
+-            .position(|window| window == START_CODE)
++fn match_anjv_ending_at(
++    data: &[u8],
++    end: usize,
++    previous_nal_header: usize,
++) -> Option<Range<usize>> {
++    let start = end.checked_sub(ANJV_TRAILER_SIZE)?;
++    if start <= previous_nal_header {
++        return None;
++    }
++    matches_anjv(data.get(start..end)?).then_some(start..end)
++}
++
++fn find_anjv_containing_start_code(
++    data: &[u8],
++    start: usize,
++    previous_nal_header: usize,
++) -> Option<Range<usize>> {
++    // ANJV_MAGIC (bytes 0..4) cannot contain [0, 0, 1], so a start code inside
++    // the 16-byte trailer can only begin at trailer offsets 4..=13.
++    let min_start = start
++        .saturating_sub(ANJV_TRAILER_SIZE - START_CODE.len())
++        .max(previous_nal_header + 1);
++    let max_start = start.checked_sub(ANJV_MAGIC.len())?;
++
++    for trailer_start in min_start..=max_start {
++        let trailer_end = trailer_start + ANJV_TRAILER_SIZE;
++        if trailer_end <= data.len()
++            && matches_anjv(&data[trailer_start..trailer_end])
++            && (trailer_end == data.len() || starts_with_nal(&data[trailer_end..]))
+         {
+-            let start = offset + start;
+-            let header_offset = start + START_CODE.len();
+-            let Some(&header) = data.get(header_offset) else {
+-                break;
+-            };
++            return Some(trailer_start..trailer_end);
++        }
++    }
+ 
+-            let end = start + B2_TRAILER_SIZE;
+-            if header == 0xb2
+-                && previous_nal_header.is_some_and(|previous| start > previous)
+-                && data.get(start..end).is_some_and(Self::matches)
+-                && (end == data.len() || starts_with_nal(&data[end..]))
+-            {
+-                // Skip start codes inside the trailer as well.
++    None
++}
++
++fn find_anjv_before_start_code(
++    data: &[u8],
++    start: usize,
++    previous_nal_header: usize,
++) -> Option<Range<usize>> {
++    // Check both 4-byte (`00 00 00 01`, ending at `start - 1`) and 3-byte
++    // (`00 00 01`, ending at `start`) start codes; the 4-byte magic makes
++    // these two positions mutually exclusive even when the trailer's last
++    // byte is 0x00.
++    if start > 0 && data[start - 1] == 0 {
++        let end = start - 1;
++        if starts_with_nal(&data[end..])
++            && let Some(range) = match_anjv_ending_at(data, end, previous_nal_header)
++        {
++            return Some(range);
++        }
++    }
++
++    if starts_with_nal(&data[start..]) {
++        return match_anjv_ending_at(data, start, previous_nal_header);
++    }
++
++    None
++}
++
++fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
++    let mut ranges = Vec::new();
++    let mut offset = 0;
++    let mut previous_nal_header = None;
++
++    while let Some(start) = data[offset..]
++        .windows(START_CODE.len())
++        .position(|window| window == START_CODE)
++    {
++        let start = offset + start;
++        let header_offset = start + START_CODE.len();
++
++        if let Some(previous) = previous_nal_header {
++            if let Some(range) = find_anjv_containing_start_code(data, start, previous) {
++                offset = range.end;
++                ranges.push(Trailer {
++                    kind: TrailerKind::Anjv,
++                    range,
++                    avc_length: None,
++                });
++                previous_nal_header = None;
++                continue;
++            }
++
++            if let Some(range) = find_anjv_before_start_code(data, start, previous) {
+                 ranges.push(Trailer {
+-                    range: start..end,
++                    kind: TrailerKind::Anjv,
++                    range,
+                     avc_length: None,
+                 });
+-                offset = end;
+-            } else {
+-                previous_nal_header = check_forbidden_zero_bit(header).then_some(header_offset);
+-                offset = header_offset + 1;
+             }
+         }
+ 
+-        ranges
+-    }
++        let Some(&header) = data.get(header_offset) else {
++            break;
++        };
+ 
+-    fn find_avc_trailers(data: &[u8], length_size: usize) -> Option<Vec<Trailer>> {
+-        let mut trailers = Vec::new();
+-        let mut offset = 0;
+-
+-        while offset < data.len() {
+-            let prefix = offset..offset.checked_add(length_size)?;
+-            let mut length = [0; 4];
+-            length[4 - length_size..].copy_from_slice(data.get(prefix.clone())?);
+-
+-            let length = u32::from_be_bytes(length);
+-            let nal_end = prefix.end.checked_add(length as usize)?;
+-            let nal = data.get(prefix.end..nal_end)?;
+-            let (_, payload) = nal.split_first()?;
+-
+-            if payload.len() >= B2_TRAILER_SIZE {
+-                let trailer_start = nal_end - B2_TRAILER_SIZE;
+-                if Self::matches(&data[trailer_start..nal_end]) {
+-                    trailers.push(Trailer {
+-                        range: trailer_start..nal_end,
+-                        avc_length: Some((prefix, length - B2_TRAILER_SIZE as u32)),
+-                    });
+-                }
+-            }
+-            offset = nal_end;
++        let end = start + B2_TRAILER_SIZE;
++        if header == 0xb2
++            && previous_nal_header.is_some_and(|previous| start > previous)
++            && data.get(start..end).is_some_and(matches_acti_b2)
++            && (end == data.len() || starts_with_nal(&data[end..]))
++        {
++            // Skip start codes inside the trailer as well.
++            ranges.push(Trailer {
++                kind: TrailerKind::ActiB2,
++                range: start..end,
++                avc_length: None,
++            });
++            previous_nal_header = None;
++            offset = end;
++        } else {
++            previous_nal_header = check_forbidden_zero_bit(header).then_some(header_offset);
++            offset = header_offset + 1;
+         }
++    }
++
++    if let Some(previous) = previous_nal_header
++        && let Some(range) = match_anjv_ending_at(data, data.len(), previous)
++    {
++        ranges.push(Trailer {
++            kind: TrailerKind::Anjv,
++            range,
++            avc_length: None,
++        });
++    }
++
++    ranges
++}
+ 
+-        Some(trailers)
++fn find_avc_trailers(data: &[u8], length_size: usize) -> Option<Vec<Trailer>> {
++    let mut trailers = Vec::new();
++    let mut offset = 0;
++
++    while offset < data.len() {
++        let prefix = offset..offset.checked_add(length_size)?;
++        let mut length = [0; 4];
++        length[4 - length_size..].copy_from_slice(data.get(prefix.clone())?);
++
++        let length = u32::from_be_bytes(length);
++        let nal_end = prefix.end.checked_add(length as usize)?;
++        let nal = data.get(prefix.end..nal_end)?;
++        let (_, payload) = nal.split_first()?;
++
++        if payload.len() >= B2_TRAILER_SIZE
++            && matches_acti_b2(&data[nal_end - B2_TRAILER_SIZE..nal_end])
++        {
++            let trailer_start = nal_end - B2_TRAILER_SIZE;
++            trailers.push(Trailer {
++                kind: TrailerKind::ActiB2,
++                range: trailer_start..nal_end,
++                avc_length: Some((prefix, length - B2_TRAILER_SIZE as u32)),
++            });
++        } else if payload.len() >= ANJV_TRAILER_SIZE
++            && matches_anjv(&data[nal_end - ANJV_TRAILER_SIZE..nal_end])
++        {
++            let trailer_start = nal_end - ANJV_TRAILER_SIZE;
++            trailers.push(Trailer {
++                kind: TrailerKind::Anjv,
++                range: trailer_start..nal_end,
++                avc_length: Some((prefix, length - ANJV_TRAILER_SIZE as u32)),
++            });
++        }
++        offset = nal_end;
+     }
++
++    Some(trailers)
+ }
+ 
+ fn starts_with_nal(data: &[u8]) -> bool {
+diff --git a/video/h264/src/corrector/mod.rs b/video/h264/src/corrector/mod.rs
+index 60ba8ef28..30526e979 100644
+--- a/video/h264/src/corrector/mod.rs
++++ b/video/h264/src/corrector/mod.rs
+@@ -11,7 +11,7 @@
+  * @short-description: Correct malformed H.264 streams
+  *
+  * Corrects malformed H.264 streams. It currently removes ACTi B2 trailers
+- * appended to H.264 NAL units.
++ * and ANJV camera trailers appended to H.264 NAL units.
+  *
+  * |[
+  * gst-launch-1.0 filesrc location=input.mp4 ! qtdemux ! h264corrector ! h264parse ! fakesink
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index 1b913f94d..ef403d824 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -188,3 +188,155 @@ fn passes_malformed_avc_au_unchanged() {
+         }
+     }
+ }
++
++fn anjv_trailer(framerate: u8, frame_count: u32, last_idr_count: u32) -> [u8; 16] {
++    let mut trailer = [0; 16];
++    trailer[..4].copy_from_slice(&[0x4d, 0x3c, 0x2b, 0x1a]);
++    trailer[4] = framerate;
++    trailer[8..12].copy_from_slice(&frame_count.to_le_bytes());
++    trailer[12..16].copy_from_slice(&last_idr_count.to_le_bytes());
++    trailer
++}
++
++#[test]
++fn strips_anjv_trailer_from_nal() {
++    let mut h = byte_stream_harness("nal");
++
++    // Includes real-world trailers where bytes 5..9 form 00 00 00 01 followed
++    // by a fake NAL header (0x27 SPS, 0x4f Subset SPS, 0x48 PPS), small
++    // counters with trailing zero bytes, IDR frames, and u32 wraparound.
++    let trailers = [
++        anjv_trailer(15, 0x02db_2702, 0x02db_26ec),
++        anjv_trailer(15, 0x02db_26ec, 0x02db_26ec),
++        anjv_trailer(15, 0x02db_2701, 0x02db_26ec),
++        anjv_trailer(15, 0x02db_4f01, 0x02db_4edb),
++        anjv_trailer(15, 0x02db_4801, 0x02db_47ec),
++        anjv_trailer(12, 0x0017_c4a0, 0x0017_c48f),
++        anjv_trailer(13, 0x0017_c4a1, 0x0017_c48f),
++        anjv_trailer(0, 1, 1),
++        anjv_trailer(15, 1, 1),
++        anjv_trailer(15, 5, u32::MAX - 10),
++        anjv_trailer(15, 0x0100_0005, 0x0100_0000),
++    ];
++
++    for trailer in trailers {
++        check_buffer(&mut h, [SLICE, &trailer].concat(), SLICE);
++        check_buffer(&mut h, [IDR, &trailer].concat(), IDR);
++    }
++}
++
++#[test]
++fn strips_anjv_trailers_from_au() {
++    let mut h = byte_stream_harness("au");
++    let sps: &[u8] = &[0, 0, 0, 1, 0x67, 0x64, 0x80];
++    let end_of_stream: &[u8] = &[0, 0, 1, 0x0b];
++
++    // False Annex-B SPS start code inside the trailer.
++    let fake_sps = anjv_trailer(15, 0x02db_2701, 0x02db_26ec);
++    // Ends with 0x00 followed by a 3-byte start code (IDR).
++    let trailing_zero_before_3byte = anjv_trailer(12, 0x0017_c4a0, 0x0017_c48f);
++    // Embedded start codes + trailing 0x00 bytes followed by a 4-byte start code (SLICE).
++    let trailing_zeros_before_4byte = anjv_trailer(15, 1, 1);
++    // Normal trailer without embedded start codes.
++    let normal = anjv_trailer(15, 0x02db_2702, 0x02db_26ec);
++
++    let input = [
++        sps,
++        IDR,
++        &fake_sps,
++        SLICE,
++        &trailing_zero_before_3byte,
++        IDR,
++        &trailing_zeros_before_4byte,
++        SLICE,
++        &normal,
++        end_of_stream,
++        &fake_sps,
++    ]
++    .concat();
++    let expected = [sps, IDR, SLICE, IDR, SLICE, end_of_stream].concat();
++
++    check_buffer(&mut h, input, &expected);
++}
++
++#[test]
++fn preserves_invalid_anjv_data() {
++    let mut h = byte_stream_harness("au");
++    let normal = anjv_trailer(15, 0x02db_2702, 0x02db_26ec);
++    let fake_sps = anjv_trailer(15, 0x02db_2701, 0x02db_26ec);
++
++    let mut bad_fps_byte5 = normal;
++    bad_fps_byte5[5] = 1;
++    let mut bad_fps_byte6 = normal;
++    bad_fps_byte6[6] = 1;
++    let mut bad_fps_byte7 = normal;
++    bad_fps_byte7[7] = 1;
++
++    let too_far_from_idr = anjv_trailer(15, 5000, 903);
++    let negative_gop_offset = anjv_trailer(15, 10, 11);
++
++    for input in [
++        normal.to_vec(),
++        fake_sps.to_vec(),
++        [&[0, 0, 0, 1][..], &normal].concat(),
++        [&[0, 0, 0, 1][..], &fake_sps].concat(),
++        [SLICE, &normal[..normal.len() - 1]].concat(),
++        [SLICE, &normal, &[0xff]].concat(),
++        [SLICE, &fake_sps, &[0xff]].concat(),
++        [SLICE, &bad_fps_byte5].concat(),
++        [SLICE, &bad_fps_byte6].concat(),
++        [SLICE, &bad_fps_byte7].concat(),
++        [SLICE, &too_far_from_idr].concat(),
++        [SLICE, &negative_gop_offset].concat(),
++    ] {
++        check_buffer(&mut h, input.clone(), &input);
++    }
++}
++
++#[test]
++fn rewrites_avc_lengths_for_anjv() {
++    let slice: &[u8] = &[0x41, 0x88, 0x80];
++    let idr: &[u8] = &[0x65, 0x88, 0x80];
++    let sps: &[u8] = &[0x67, 0x42, 0x00, 0x1e, 0x80];
++    let pps: &[u8] = &[0x68, 0xce, 0x80];
++    let end_of_stream: &[u8] = &[0x0b];
++
++    let fake_sps = anjv_trailer(15, 0x02db_2701, 0x02db_26ec);
++    let trailing_zero = anjv_trailer(12, 0x0017_c4a0, 0x0017_c48f);
++
++    let dirty_idr = [idr, &fake_sps].concat();
++    let dirty_slice = [slice, &trailing_zero].concat();
++    let dirty_end_of_stream = [end_of_stream, &fake_sps].concat();
++    let input_nals = [
++        sps,
++        pps,
++        dirty_idr.as_slice(),
++        dirty_slice.as_slice(),
++        dirty_end_of_stream.as_slice(),
++    ];
++    let expected_nals = [sps, pps, idr, slice, end_of_stream];
++
++    for length_size in [1, 2, 4] {
++        let input = avc_au(length_size, &input_nals);
++        let expected = avc_au(length_size, &expected_nals);
++        for stream_format in ["avc", "avc3"] {
++            let mut h = avc_harness(stream_format, length_size);
++            check_buffer(&mut h, input.clone(), &expected);
++        }
++    }
++}
++
++#[test]
++fn passes_malformed_avc_au_with_anjv_unchanged() {
++    let fake_sps = anjv_trailer(15, 0x02db_2701, 0x02db_26ec);
++    let dirty_slice = [&SLICE[4..], &fake_sps].concat();
++    let first_nal = avc_au(2, &[&dirty_slice]);
++
++    for stream_format in ["avc", "avc3"] {
++        let mut h = avc_harness(stream_format, 2);
++        for invalid_nal in [&[0][..], &[0, 0], &[0, 5, 0x41]] {
++            let input = [first_nal.as_slice(), invalid_nal].concat();
++            check_buffer(&mut h, input.clone(), &input);
++        }
++    }
++}
