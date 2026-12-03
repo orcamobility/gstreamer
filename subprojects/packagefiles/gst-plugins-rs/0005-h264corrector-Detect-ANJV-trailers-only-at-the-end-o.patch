@@ -1,0 +1,167 @@
+From 59099ad271098aaa137c747ee1732f8bec82cd3e Mon Sep 17 00:00:00 2001
+From: Seungha Yang <seungha@centricular.com>
+Date: Thu, 3 Dec 2026 19:38:01 +0900
+Subject: [PATCH 5/5] h264corrector: Detect ANJV trailers only at the end of
+ byte-stream NALs
+
+Since the ANJV trailer pattern can occur across a real NAL boundary in
+a valid stream, check for the trailer only at the end of each NAL-aligned
+buffer.
+---
+ video/h264/src/corrector/imp.rs | 94 +++++++--------------------------
+ video/h264/tests/corrector.rs   | 10 ++++
+ 2 files changed, 29 insertions(+), 75 deletions(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index 867f8e404..bc0aab204 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -276,69 +276,27 @@ fn matches_anjv(data: &[u8]) -> bool {
+     frame_count.wrapping_sub(last_idr_count) <= ANJV_MAX_GOP_OFFSET
+ }
+ 
+-fn match_anjv_ending_at(
+-    data: &[u8],
+-    end: usize,
+-    previous_nal_header: usize,
+-) -> Option<Range<usize>> {
++fn find_anjv_at_end(data: &[u8]) -> Option<Range<usize>> {
++    let end = data.len();
+     let start = end.checked_sub(ANJV_TRAILER_SIZE)?;
+-    if start <= previous_nal_header {
+-        return None;
+-    }
+-    matches_anjv(data.get(start..end)?).then_some(start..end)
+-}
+-
+-fn find_anjv_containing_start_code(
+-    data: &[u8],
+-    start: usize,
+-    previous_nal_header: usize,
+-) -> Option<Range<usize>> {
+-    // ANJV_MAGIC (bytes 0..4) cannot contain [0, 0, 1], so a start code inside
+-    // the 16-byte trailer can only begin at trailer offsets 4..=13.
+-    let min_start = start
+-        .saturating_sub(ANJV_TRAILER_SIZE - START_CODE.len())
+-        .max(previous_nal_header + 1);
+-    let max_start = start.checked_sub(ANJV_MAGIC.len())?;
+-
+-    for trailer_start in min_start..=max_start {
+-        let trailer_end = trailer_start + ANJV_TRAILER_SIZE;
+-        if trailer_end <= data.len()
+-            && matches_anjv(&data[trailer_start..trailer_end])
+-            && (trailer_end == data.len() || starts_with_nal(&data[trailer_end..]))
+-        {
+-            return Some(trailer_start..trailer_end);
+-        }
++    if matches_anjv(&data[start..]) {
++        return Some(start..end);
+     }
+ 
+-    None
+-}
+-
+-fn find_anjv_before_start_code(
+-    data: &[u8],
+-    start: usize,
+-    previous_nal_header: usize,
+-) -> Option<Range<usize>> {
+-    // Check both 4-byte (`00 00 00 01`, ending at `start - 1`) and 3-byte
+-    // (`00 00 01`, ending at `start`) start codes; the 4-byte magic makes
+-    // these two positions mutually exclusive even when the trailer's last
+-    // byte is 0x00.
+-    if start > 0 && data[start - 1] == 0 {
+-        let end = start - 1;
+-        if starts_with_nal(&data[end..])
+-            && let Some(range) = match_anjv_ending_at(data, end, previous_nal_header)
+-        {
++    // A trailing zero byte can follow the trailer in a byte stream.
++    if data.last() == Some(&0) {
++        let range = start.checked_sub(1)?..end - 1;
++        if matches_anjv(&data[range.clone()]) {
+             return Some(range);
+         }
+     }
+ 
+-    if starts_with_nal(&data[start..]) {
+-        return match_anjv_ending_at(data, start, previous_nal_header);
+-    }
+-
+     None
+ }
+ 
+ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
++    let anjv_range = find_anjv_at_end(data);
++
+     let mut ranges = Vec::new();
+     let mut offset = 0;
+     let mut previous_nal_header = None;
+@@ -348,29 +306,15 @@ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+         .position(|window| window == START_CODE)
+     {
+         let start = offset + start;
+-        let header_offset = start + START_CODE.len();
+-
+-        if let Some(previous) = previous_nal_header {
+-            if let Some(range) = find_anjv_containing_start_code(data, start, previous) {
+-                offset = range.end;
+-                ranges.push(Trailer {
+-                    kind: TrailerKind::Anjv,
+-                    range,
+-                    avc_length: None,
+-                });
+-                previous_nal_header = None;
+-                continue;
+-            }
+-
+-            if let Some(range) = find_anjv_before_start_code(data, start, previous) {
+-                ranges.push(Trailer {
+-                    kind: TrailerKind::Anjv,
+-                    range,
+-                    avc_length: None,
+-                });
+-            }
++        // Use the buffer boundary for the ANJV trailer, which can contain start codes.
++        if anjv_range
++            .as_ref()
++            .is_some_and(|range| start >= range.start)
++        {
++            break;
+         }
+ 
++        let header_offset = start + START_CODE.len();
+         let Some(&header) = data.get(header_offset) else {
+             break;
+         };
+@@ -395,8 +339,8 @@ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+         }
+     }
+ 
+-    if let Some(previous) = previous_nal_header
+-        && let Some(range) = match_anjv_ending_at(data, data.len(), previous)
++    if let Some(range) = anjv_range
++        && previous_nal_header.is_some_and(|previous| previous < range.start)
+     {
+         ranges.push(Trailer {
+             kind: TrailerKind::Anjv,
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index baba0d071..2b18ab11d 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -237,6 +237,16 @@ fn strips_anjv_trailer_from_nal() {
+     }
+ }
+ 
++#[test]
++fn preserves_zero_byte_after_anjv_trailer() {
++    let mut h = byte_stream_harness();
++    let trailer = anjv_trailer(15, 0x02db_2701, 0x02db_26ec);
++    let input = [SLICE, &trailer, &[0x00]].concat();
++    let expected = [SLICE, &[0x00]].concat();
++
++    check_buffer(&mut h, input, &expected);
++}
++
+ #[test]
+ fn preserves_invalid_anjv_data() {
+     let mut h = byte_stream_harness();

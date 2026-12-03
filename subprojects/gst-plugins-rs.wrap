@@ -3,4 +3,4 @@ directory=gst-plugins-rs
 url=https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git
 push-url=git@gitlab.freedesktop.org:gstreamer/gst-plugins-rs.git
 revision=a1f848957b0c0747f0008b19cc30eb55ba08a338
-diff_files = gst-plugins-rs/0001-isobmff-fmp4mux-advance-chunk-start-after-empty-drain.patch, gst-plugins-rs/0002-h264-add-the-h264-plugin-and-h264corrector-element.patch
+diff_files = gst-plugins-rs/0001-isobmff-fmp4mux-advance-chunk-start-after-empty-drain.patch, gst-plugins-rs/0002-h264-add-the-h264-plugin-and-h264corrector-element.patch, gst-plugins-rs/0003-h264corrector-Strip-16-byte-ANJV-camera-trailers.patch, gst-plugins-rs/0004-h264corrector-Require-NAL-alignment-for-byte-stream-.patch, gst-plugins-rs/0005-h264corrector-Detect-ANJV-trailers-only-at-the-end-o.patch

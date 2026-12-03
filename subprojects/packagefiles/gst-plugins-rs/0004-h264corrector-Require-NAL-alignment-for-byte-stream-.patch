@@ -1,0 +1,216 @@
+From 19bcf7d626c56fc2fdc33f302d7ba0fd26841f25 Mon Sep 17 00:00:00 2001
+From: Seungha Yang <seungha@centricular.com>
+Date: Thu, 3 Dec 2026 19:30:45 +0900
+Subject: [PATCH 4/5] h264corrector: Require NAL alignment for byte-stream
+ input
+
+Malformed H.264 streams can contain spurious Annex B start codes. With
+AU byte-stream input, the corrector cannot reliably distinguish
+them from real NAL boundaries.
+
+Require NAL alignment so the corrector can use buffer boundaries
+---
+ docs/plugins/gst_plugins_cache.json |  4 +-
+ video/h264/src/corrector/imp.rs     |  2 +-
+ video/h264/tests/corrector.rs       | 98 +++++++++++------------------
+ 3 files changed, 41 insertions(+), 63 deletions(-)
+
+diff --git a/docs/plugins/gst_plugins_cache.json b/docs/plugins/gst_plugins_cache.json
+index dbe4d5bf4..3ebdde770 100644
+--- a/docs/plugins/gst_plugins_cache.json
++++ b/docs/plugins/gst_plugins_cache.json
+@@ -5647,12 +5647,12 @@
+                 "klass": "Filter/Video",
+                 "pad-templates": {
+                     "sink": {
+-                        "caps": "video/x-h264:\n  stream-format: byte-stream\n      alignment: { (string)nal, (string)au }\nvideo/x-h264:\n  stream-format: { (string)avc, (string)avc3 }\n      alignment: au\n",
++                        "caps": "video/x-h264:\n  stream-format: byte-stream\n      alignment: nal\nvideo/x-h264:\n  stream-format: { (string)avc, (string)avc3 }\n      alignment: au\n",
+                         "direction": "sink",
+                         "presence": "always"
+                     },
+                     "src": {
+-                        "caps": "video/x-h264:\n  stream-format: byte-stream\n      alignment: { (string)nal, (string)au }\nvideo/x-h264:\n  stream-format: { (string)avc, (string)avc3 }\n      alignment: au\n",
++                        "caps": "video/x-h264:\n  stream-format: byte-stream\n      alignment: nal\nvideo/x-h264:\n  stream-format: { (string)avc, (string)avc3 }\n      alignment: au\n",
+                         "direction": "src",
+                         "presence": "always"
+                     }
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index 2a8d5aa62..867f8e404 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -91,7 +91,7 @@ impl ElementImpl for H264Corrector {
+                 .structure(
+                     gst::Structure::builder("video/x-h264")
+                         .field("stream-format", "byte-stream")
+-                        .field("alignment", gst::List::new(["nal", "au"]))
++                        .field("alignment", "nal")
+                         .build(),
+                 )
+                 .structure(
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index ef403d824..baba0d071 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -8,6 +8,8 @@
+ 
+ use std::sync::Once;
+ 
++use gst::prelude::*;
++
+ const SLICE: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x41, 0x88, 0x80];
+ const IDR: &[u8] = &[0x00, 0x00, 0x01, 0x65, 0x88, 0x80];
+ 
+@@ -27,13 +29,11 @@ fn init() {
+     });
+ }
+ 
+-fn byte_stream_harness(alignment: &str) -> gst_check::Harness {
++fn byte_stream_harness() -> gst_check::Harness {
+     init();
+ 
+     let mut h = gst_check::Harness::new("h264corrector");
+-    h.set_src_caps_str(&format!(
+-        "video/x-h264,stream-format=byte-stream,alignment={alignment}"
+-    ));
++    h.set_src_caps_str("video/x-h264,stream-format=byte-stream,alignment=nal");
+     h
+ }
+ 
+@@ -48,7 +48,7 @@ fn check_buffer(h: &mut gst_check::Harness, input: Vec<u8>, expected: &[u8]) {
+ 
+ #[test]
+ fn strips_b2_trailer_from_nal() {
+-    let mut h = byte_stream_harness("nal");
++    let mut h = byte_stream_harness();
+ 
+     let mut trailer = TRAILER;
+     trailer[5] = 0;
+@@ -63,29 +63,41 @@ fn strips_b2_trailer_from_nal() {
+ }
+ 
+ #[test]
+-fn strips_b2_trailers_from_au() {
+-    let mut h = byte_stream_harness("au");
++fn rejects_au_aligned_byte_stream() {
++    init();
++    let corrector = gst::ElementFactory::make("h264corrector").build().unwrap();
++    let au_caps = "video/x-h264,stream-format=byte-stream,alignment=au"
++        .parse::<gst::Caps>()
++        .unwrap();
++
++    assert!(
++        !corrector
++            .static_pad("sink")
++            .unwrap()
++            .query_accept_caps(&au_caps)
++    );
++    assert!(
++        !corrector
++            .static_pad("src")
++            .unwrap()
++            .pad_template_caps()
++            .can_intersect(&au_caps)
++    );
++}
++
++#[test]
++fn strips_b2_trailer_from_sps_and_end_of_stream() {
++    let mut h = byte_stream_harness();
+     let sps: &[u8] = &[0, 0, 0, 1, 0x67, 0x64, 0x80];
+     let end_of_stream: &[u8] = &[0, 0, 1, 0x0b];
+-    let input = [
+-        sps,
+-        &TRAILER,
+-        IDR,
+-        &TRAILER,
+-        SLICE,
+-        &TRAILER,
+-        end_of_stream,
+-        &TRAILER,
+-    ]
+-    .concat();
+-    let expected = [sps, IDR, SLICE, end_of_stream].concat();
+-
+-    check_buffer(&mut h, input, &expected);
++    for nal in [sps, end_of_stream] {
++        check_buffer(&mut h, [nal, &TRAILER].concat(), nal);
++    }
+ }
+ 
+ #[test]
+ fn strips_b2_trailer_from_filler() {
+-    let mut h = byte_stream_harness("nal");
++    let mut h = byte_stream_harness();
+     let filler: &[u8] = &[0, 0, 0, 1, 0x0c, 0xff, 0x80];
+ 
+     check_buffer(&mut h, [filler, &TRAILER].concat(), filler);
+@@ -93,13 +105,13 @@ fn strips_b2_trailer_from_filler() {
+ 
+ #[test]
+ fn preserves_other_data() {
+-    let mut h = byte_stream_harness("au");
++    let mut h = byte_stream_harness();
+     let sei: &[u8] = &[0, 0, 1, 0x06, 0x05, 0x80];
+     let mut extended = TRAILER;
+     extended[6] = 1;
+ 
+     for input in [
+-        [SLICE, sei].concat(),
++        sei.to_vec(),
+         TRAILER.to_vec(),
+         [SLICE, &extended].concat(),
+         [SLICE, &TRAILER[..TRAILER.len() - 1]].concat(),
+@@ -200,7 +212,7 @@ fn anjv_trailer(framerate: u8, frame_count: u32, last_idr_count: u32) -> [u8; 16
+ 
+ #[test]
+ fn strips_anjv_trailer_from_nal() {
+-    let mut h = byte_stream_harness("nal");
++    let mut h = byte_stream_harness();
+ 
+     // Includes real-world trailers where bytes 5..9 form 00 00 00 01 followed
+     // by a fake NAL header (0x27 SPS, 0x4f Subset SPS, 0x48 PPS), small
+@@ -225,43 +237,9 @@ fn strips_anjv_trailer_from_nal() {
+     }
+ }
+ 
+-#[test]
+-fn strips_anjv_trailers_from_au() {
+-    let mut h = byte_stream_harness("au");
+-    let sps: &[u8] = &[0, 0, 0, 1, 0x67, 0x64, 0x80];
+-    let end_of_stream: &[u8] = &[0, 0, 1, 0x0b];
+-
+-    // False Annex-B SPS start code inside the trailer.
+-    let fake_sps = anjv_trailer(15, 0x02db_2701, 0x02db_26ec);
+-    // Ends with 0x00 followed by a 3-byte start code (IDR).
+-    let trailing_zero_before_3byte = anjv_trailer(12, 0x0017_c4a0, 0x0017_c48f);
+-    // Embedded start codes + trailing 0x00 bytes followed by a 4-byte start code (SLICE).
+-    let trailing_zeros_before_4byte = anjv_trailer(15, 1, 1);
+-    // Normal trailer without embedded start codes.
+-    let normal = anjv_trailer(15, 0x02db_2702, 0x02db_26ec);
+-
+-    let input = [
+-        sps,
+-        IDR,
+-        &fake_sps,
+-        SLICE,
+-        &trailing_zero_before_3byte,
+-        IDR,
+-        &trailing_zeros_before_4byte,
+-        SLICE,
+-        &normal,
+-        end_of_stream,
+-        &fake_sps,
+-    ]
+-    .concat();
+-    let expected = [sps, IDR, SLICE, IDR, SLICE, end_of_stream].concat();
+-
+-    check_buffer(&mut h, input, &expected);
+-}
+-
+ #[test]
+ fn preserves_invalid_anjv_data() {
+-    let mut h = byte_stream_harness("au");
++    let mut h = byte_stream_harness();
+     let normal = anjv_trailer(15, 0x02db_2702, 0x02db_26ec);
+     let fake_sps = anjv_trailer(15, 0x02db_2701, 0x02db_26ec);
+ 
