@@ -17,6 +17,12 @@
 
 G_BEGIN_DECLS
 
+#define GstNvIpcBufferPool GstNvCustomIpcBufferPool
+#define GstNvIpcBufferPoolClass GstNvCustomIpcBufferPoolClass
+#define GstNvIpcBufferPoolPrivate GstNvCustomIpcBufferPoolPrivate
+#define GstNvIpcMemoryAllocator GstNvCustomIpcMemoryAllocator
+#define GstNvIpcMemoryAllocatorClass GstNvCustomIpcMemoryAllocatorClass
+
 typedef struct _GstNvIpcBufferPool GstNvIpcBufferPool;
 typedef struct _GstNvIpcBufferPoolClass GstNvIpcBufferPoolClass;
 typedef struct _GstNvIpcBufferPoolPrivate GstNvIpcBufferPoolPrivate;
