@@ -60,7 +60,7 @@ struct _GstNvIpcBufferPoolPrivate
 GType gst_nvipc_memory_allocator_get_type (void);
 
 #define gst_nvipc_buffer_pool_parent_class parent_class
-G_DEFINE_TYPE_WITH_CODE (GstNvIpcBufferPool, gst_nvipc_buffer_pool, GST_TYPE_BUFFER_POOL, G_ADD_PRIVATE (GstNvIpcBufferPool));
+G_DEFINE_TYPE_WITH_CODE (GstNvCustomIpcBufferPool, gst_nvipc_buffer_pool, GST_TYPE_BUFFER_POOL, G_ADD_PRIVATE (GstNvCustomIpcBufferPool));
 
 G_DEFINE_TYPE (GstNvIpcMemoryAllocator, gst_nvipc_memory_allocator,
     GST_TYPE_ALLOCATOR);

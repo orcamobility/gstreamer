@@ -160,7 +160,7 @@ gst_unixfdsink_compute_hw_get_type (void)
   static GType compute_hw_type = 0;
 
   if(!compute_hw_type) {
-    compute_hw_type = g_enum_register_static ("GstUnixFdSinkComputeHw",
+    compute_hw_type = g_enum_register_static ("GstNvCustomUnixFdSinkComputeHw",
        compute_hw);
   }
 
