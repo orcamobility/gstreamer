@@ -1,0 +1,409 @@
+From 28d1c0b42a4549b1e504dc53a08728ce8c79a074 Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Wed, 9 Dec 2026 13:35:55 +0100
+Subject: [PATCH 6/7] fmp4mux: Keep chunked fragment starts on keyframes for
+ long GOPs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+In chunk mode, when a GOP ran past fragment_end_pts:
+- check_stream_filled() had an inverted DELTA_UNIT check in both
+  chunk-duration and keyframe-chunk branches, marking a leftover
+  partial GOP starting on a delta frame as a late GOP and ending the
+  fragment early.
+- check_stream_filled() also marked fragment_filled even when the
+  crossing GOP extended past the current chunk window, so
+  drain_buffers_one_stream() clamped dequeue_end_pts to
+  fragment_end_pts and split mid-GOP, making the next fragment start on
+  delta frames.
+
+Flip both DELTA_UNIT checks and wait until the crossing GOP fits in the
+current chunk before finishing the fragment, unless an earlier
+finalized GOP is already queued to close on a keyframe before
+fragment_end_pts. When draining an extended fragment, allow draining up
+to the oldest GOP's end within the current chunk so it finishes cleanly
+without pulling in subsequent GOPs.
+
+Also tightened test_large_gop_split_at_fragment_boundary_chunked and
+added tests for extended fragments with audio and keyframes right
+before fragment_end_pts.
+
+Co-authored-by: Piotr Brzeziński <piotr@centricular.com>
+Part-of: <https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs/-/merge_requests/3488>
+---
+ mux/isobmff/src/isobmff/fmp4mux/imp.rs |  47 +++--
+ mux/isobmff/tests/fmp4_tests.rs        | 248 ++++++++++++++++++++++---
+ 2 files changed, 255 insertions(+), 40 deletions(-)
+
+diff --git a/mux/isobmff/src/isobmff/fmp4mux/imp.rs b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+index b5c400cb5..6c9cbe64a 100644
+--- a/mux/isobmff/src/isobmff/fmp4mux/imp.rs
++++ b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+@@ -1746,7 +1746,7 @@ impl FMP4Mux {
+                         // previously drained a partial GOP because the GOP is ending too far after the
+                         // planned fragment end.
+                         if gop.start_pts > fragment_end_pts
+-                            && gop.buffers.first().is_some_and(|b| {
++                            && !gop.buffers.first().is_some_and(|b| {
+                                 b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
+                             })
+                         {
+@@ -1761,22 +1761,31 @@ impl FMP4Mux {
+                         }
+                     }
+ 
+-                    // We can only finish a fragment if a full GOP with final end PTS is queued and it
+-                    // ends at or after the fragment end PTS.
+-                    if let Some((gop_idx, gop)) = stream
+-                        .queued_gops
+-                        .iter()
+-                        .enumerate()
+-                        .find(|(_idx, gop)| gop.final_end_pts || stream.sinkpad.is_eos())
++                    // queued_gops has the newest GOPs at the front and the oldest at the back.
++                    // Finish the fragment once the oldest GOP is finalized and either ends
++                    // inside this chunk past fragment_end_pts, or ends before fragment_end_pts
++                    // while a newer GOP reaches it.
++                    if let Some(oldest_gop) = stream.queued_gops.back()
++                        && (oldest_gop.final_end_pts || stream.sinkpad.is_eos())
+                     {
+                         gst::trace!(
+                             CAT,
+                             obj = stream.sinkpad,
+-                            "GOP {gop_idx} start PTS {}, GOP end PTS {}",
+-                            gop.start_pts,
+-                            gop.end_pts,
++                            "Oldest GOP start PTS {}, end PTS {}",
++                            oldest_gop.start_pts,
++                            oldest_gop.end_pts,
+                         );
+-                        if gop.end_pts >= fragment_end_pts {
++                        let fragment_filled = if oldest_gop.end_pts >= fragment_end_pts {
++                            // Keep draining chunks until this long GOP ends
++                            oldest_gop.end_pts <= chunk_end_pts
++                        } else {
++                            // Close the fragment on the keyframe at the end of oldest_gop
++                            stream
++                                .queued_gops
++                                .front()
++                                .is_some_and(|newest_gop| newest_gop.end_pts >= fragment_end_pts)
++                        };
++                        if fragment_filled {
+                             gst::debug!(
+                                 CAT,
+                                 obj = stream.sinkpad,
+@@ -1876,7 +1885,7 @@ impl FMP4Mux {
+                     // previously drained a partial GOP because the GOP is ending too far after the
+                     // planned fragment end.
+                     if gop.start_pts > fragment_end_pts
+-                        && gop.buffers.first().is_some_and(|b| {
++                        && !gop.buffers.first().is_some_and(|b| {
+                             b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
+                         })
+                     {
+@@ -2278,8 +2287,16 @@ impl FMP4Mux {
+             } else if chunk_strategy.is_keyframe() {
+                 stream.queued_gops.back().as_ref().unwrap().end_pts
+             } else if fragment_filled {
+-                // Fragment is filled, so only dequeue everything until the latest GOP
+-                fragment_end_pts
++                // Fragment is filled, drain up to fragment_end_pts or the end of the oldest GOP
++                // within this chunk if it crosses fragment_end_pts.
++                let oldest_gop_end_pts = stream.queued_gops.back().unwrap().end_pts;
++                cmp::max(
++                    fragment_end_pts,
++                    cmp::min(
++                        oldest_gop_end_pts,
++                        chunk_start_pts + settings.chunk_duration.unwrap(),
++                    ),
++                )
+             } else {
+                 assert!(settings.chunk_duration.is_some());
+                 // Fragment is not filled and we either have a full chunk or timeout
+diff --git a/mux/isobmff/tests/fmp4_tests.rs b/mux/isobmff/tests/fmp4_tests.rs
+index ad3067ac0..17bd3e0ab 100644
+--- a/mux/isobmff/tests/fmp4_tests.rs
++++ b/mux/isobmff/tests/fmp4_tests.rs
+@@ -5039,10 +5039,9 @@ fn test_fragment_filled_gop_starts_after_fragment_end_chunked() {
+         gst::BufferFlags::HEADER | gst::BufferFlags::DISCONT
+     );
+ 
+-    // The first 5 chunks (0-4s, 5×1s) each contain video data.
+-    // Chunk 5 at 5s is the fragment boundary chunk (short because GOP
+-    // extends past 5s). After the fragment transition, chunks continue
+-    // normally without stalling.
++    // The first GOP runs until the keyframe at 10.5s, so chunks continue
++    // draining across the 5s fragment target without stalling until fragment 2
++    // starts at 10.5s.
+     let mut num_chunks = 0u32;
+     while h1.buffers_in_queue() > 0 {
+         let buf = h1.pull().unwrap();
+@@ -5128,26 +5127,33 @@ fn test_large_gop_split_at_fragment_boundary_chunked() {
+ 
+     h.crank_single_clock_wait().unwrap();
+ 
+-    let mut num_buffers = 0;
++    let header = h.pull().unwrap();
++    assert_eq!(
++        header.flags(),
++        gst::BufferFlags::HEADER | gst::BufferFlags::DISCONT
++    );
+ 
+-    // verify each chunk is ≤ chunk_duration and count data buffers.
++    let mut num_buffers = 0;
+     let mut max_chunk_duration = gst::ClockTime::ZERO;
+-    while h.buffers_in_queue() > 0 {
+-        let buf = h.pull().unwrap();
+-        if buf.flags().contains(gst::BufferFlags::HEADER) {
+-            if let Some(dur) = buf.duration() {
+-                max_chunk_duration = std::cmp::max(max_chunk_duration, dur);
++    let mut fragment_starts = Vec::new();
++    let mut drain_queue = |h: &mut gst_check::Harness| {
++        while h.buffers_in_queue() > 0 {
++            let buf = h.pull().unwrap();
++            if buf.flags().contains(gst::BufferFlags::HEADER) {
++                if let Some(dur) = buf.duration() {
++                    max_chunk_duration = std::cmp::max(max_chunk_duration, dur);
++                }
++                if buf.flags() == gst::BufferFlags::HEADER {
++                    fragment_starts.push((buf.pts().unwrap(), buf.offset()));
++                }
++            } else {
++                num_buffers += 1;
+             }
+-        } else {
+-            num_buffers += 1;
+         }
+-    }
++    };
+ 
+-    assert!(
+-        max_chunk_duration <= 1.seconds(),
+-        "Large chunk detected: duration {:?} exceeds chunk_duration",
+-        max_chunk_duration
+-    );
++    // verify each chunk is ≤ chunk_duration and count data buffers.
++    drain_queue(&mut h);
+ 
+     h.push_event(gst::event::Eos::new());
+ 
+@@ -5162,14 +5168,18 @@ fn test_large_gop_split_at_fragment_boundary_chunked() {
+     let ev = h.pull_event().unwrap();
+     assert_eq!(ev.type_(), gst::EventType::Eos);
+ 
+-    while h.buffers_in_queue() > 0 {
+-        let buf = h.pull().unwrap();
+-        if !buf.flags().contains(gst::BufferFlags::HEADER) {
+-            num_buffers += 1;
+-        }
+-    }
++    drain_queue(&mut h);
+ 
++    assert!(
++        max_chunk_duration <= 1.seconds(),
++        "Large chunk detected: duration {:?} exceeds chunk_duration",
++        max_chunk_duration
++    );
+     assert_eq!(num_buffers, 22);
++    assert_eq!(
++        fragment_starts,
++        vec![(gst::ClockTime::ZERO, 1), (10_500.mseconds(), 2)]
++    );
+ }
+ 
+ fn drain_media_buffers(h: &mut gst_check::Harness) -> Vec<gst::ClockTime> {
+@@ -5562,3 +5572,191 @@ fn test_multi_stream_video_gap_continuous_audio_chunked() {
+     assert_eq!(out_video, video_count);
+     assert_eq!(out_audio, 80);
+ }
++
++#[test]
++fn test_chunked_extended_fragment_with_audio() {
++    init();
++
++    let mut h1 = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
++    let mut h2 = gst_check::Harness::with_element(&h1.element().unwrap(), Some("sink_1"), None);
++    let mux = h1.element().unwrap();
++    mux.set_property("fragment-duration", 2.seconds());
++    mux.set_property("chunk-duration", 300.mseconds());
++
++    h1.set_src_caps(
++        gst::Caps::builder("video/x-h264")
++            .field("width", 320i32)
++            .field("height", 240i32)
++            .field("framerate", gst::Fraction::new(20, 1))
++            .field("stream-format", "avc")
++            .field("alignment", "au")
++            .field("codec_data", gst::Buffer::with_size(1).unwrap())
++            .build(),
++    );
++    h1.play();
++
++    h2.set_src_caps(
++        gst::Caps::builder("audio/mpeg")
++            .field("mpegversion", 4i32)
++            .field("channels", 1i32)
++            .field("rate", 48000i32)
++            .field("stream-format", "raw")
++            .field("base-profile", "lc")
++            .field("profile", "lc")
++            .field("level", "2")
++            .field(
++                "codec_data",
++                gst::Buffer::from_slice([0x11, 0x88, 0x56, 0xe5, 0x00]),
++            )
++            .build(),
++    );
++    h2.play();
++
++    // Keyframes at 0s, 1.80s and 2.05s so fragment 1 ends at 2.05s
++    // and audio drains up to 2.05s as well
++    let dur = 50.mseconds();
++    for i in 0..44u64 {
++        let mut vbuf = gst::Buffer::with_size(1).unwrap();
++        {
++            let buf = vbuf.get_mut().unwrap();
++            buf.set_pts(i * dur);
++            buf.set_dts(i * dur);
++            buf.set_duration(dur);
++            if i != 0 && i != 36 && i != 41 {
++                buf.set_flags(gst::BufferFlags::DELTA_UNIT);
++            }
++        }
++        assert_eq!(h1.push(vbuf), Ok(gst::FlowSuccess::Ok));
++
++        let mut abuf = gst::Buffer::with_size(1).unwrap();
++        {
++            let buf = abuf.get_mut().unwrap();
++            buf.set_pts(i * dur);
++            buf.set_duration(dur);
++        }
++        assert_eq!(h2.push(abuf), Ok(gst::FlowSuccess::Ok));
++    }
++
++    h1.push_event(gst::event::Eos::new());
++    h2.push_event(gst::event::Eos::new());
++    let ev = h1.pull_event().unwrap();
++    assert_eq!(ev.type_(), gst::EventType::StreamStart);
++    let ev = h1.pull_event().unwrap();
++    assert_eq!(ev.type_(), gst::EventType::Caps);
++    let ev = h1.pull_event().unwrap();
++    assert_eq!(ev.type_(), gst::EventType::Segment);
++    let ev = h1.pull_event().unwrap();
++    assert_eq!(ev.type_(), gst::EventType::Eos);
++
++    let init_header = h1.pull().unwrap();
++    assert_eq!(
++        init_header.flags(),
++        gst::BufferFlags::HEADER | gst::BufferFlags::DISCONT
++    );
++    let base_pts = init_header.pts().unwrap();
++
++    let mut chunks = Vec::new();
++    while h1.buffers_in_queue() > 0 {
++        let buf = h1.pull().unwrap();
++        if buf.flags().contains(gst::BufferFlags::HEADER) {
++            chunks.push((
++                buf.flags(),
++                buf.pts().unwrap() - base_pts,
++                buf.duration().unwrap(),
++                buf.offset(),
++                0usize,
++            ));
++        } else {
++            chunks.last_mut().unwrap().4 += 1;
++        }
++    }
++
++    let chunk_flags = gst::BufferFlags::HEADER | gst::BufferFlags::DELTA_UNIT;
++    assert_eq!(
++        chunks[6..],
++        [
++            (chunk_flags, 1800.mseconds(), 250.mseconds(), 1, 10),
++            (
++                gst::BufferFlags::HEADER,
++                2050.mseconds(),
++                150.mseconds(),
++                2,
++                6
++            ),
++        ]
++    );
++}
++
++#[test]
++fn test_chunked_keyframe_before_fragment_end() {
++    init();
++
++    let mut h = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
++    let mux = h.element().unwrap();
++    mux.set_property("fragment-duration", 2.seconds());
++    mux.set_property("chunk-duration", 300.mseconds());
++
++    h.set_src_caps(
++        gst::Caps::builder("video/x-h264")
++            .field("width", 320i32)
++            .field("height", 240i32)
++            .field("framerate", gst::Fraction::new(20, 1))
++            .field("stream-format", "avc")
++            .field("alignment", "au")
++            .field("codec_data", gst::Buffer::with_size(1).unwrap())
++            .build(),
++    );
++    h.play();
++
++    // Keyframes at 0s, 1.95s and 3.0s so fragment 1 closes on the 1.95s keyframe
++    let dur = 50.mseconds();
++    for i in 0..64u64 {
++        let mut buf = gst::Buffer::with_size(1).unwrap();
++        {
++            let buf = buf.get_mut().unwrap();
++            buf.set_pts(i * dur);
++            buf.set_dts(i * dur);
++            buf.set_duration(dur);
++            if i != 0 && i != 39 && i != 60 {
++                buf.set_flags(gst::BufferFlags::DELTA_UNIT);
++            }
++        }
++        assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
++    }
++
++    h.push_event(gst::event::Eos::new());
++    let ev = h.pull_event().unwrap();
++    assert_eq!(ev.type_(), gst::EventType::StreamStart);
++    let ev = h.pull_event().unwrap();
++    assert_eq!(ev.type_(), gst::EventType::Caps);
++    let ev = h.pull_event().unwrap();
++    assert_eq!(ev.type_(), gst::EventType::Segment);
++    let ev = h.pull_event().unwrap();
++    assert_eq!(ev.type_(), gst::EventType::Eos);
++
++    let init_header = h.pull().unwrap();
++    assert_eq!(
++        init_header.flags(),
++        gst::BufferFlags::HEADER | gst::BufferFlags::DISCONT
++    );
++    let base_pts = init_header.pts().unwrap();
++
++    let mut fragment_starts = Vec::new();
++    let mut data_buffers = 0usize;
++    while h.buffers_in_queue() > 0 {
++        let buf = h.pull().unwrap();
++        if buf.flags().contains(gst::BufferFlags::HEADER) {
++            if !buf.flags().contains(gst::BufferFlags::DELTA_UNIT) {
++                fragment_starts.push((buf.pts().unwrap() - base_pts, buf.offset()));
++            }
++        } else {
++            data_buffers += 1;
++        }
++    }
++
++    assert_eq!(data_buffers, 64);
++    assert_eq!(
++        fragment_starts,
++        vec![(0.mseconds(), 1), (1950.mseconds(), 2)]
++    );
++}
+-- 
+2.50.1 (Apple Git-155)
+
