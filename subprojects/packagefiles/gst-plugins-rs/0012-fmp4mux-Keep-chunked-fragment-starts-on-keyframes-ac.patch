@@ -1,0 +1,173 @@
+From c83bf2f04607eae5c5ac82b04ef095766755d71c Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Fri, 11 Dec 2026 12:08:18 +0530
+Subject: [PATCH 12/15] fmp4mux: Keep chunked fragment starts on keyframes
+ across extended and late GOPs
+
+In chunked mode, drain_buffers_one_stream() locally downgraded
+fragment_filled to false whenever the oldest queued GOP started at or
+after fragment_end_pts, while drain_one_chunk() still committed the
+global fragment close. Combined with the split-GOP clamp, this allowed
+either an extended GOP tail or a late keyframe GOP (when audio voted
+fragment_filled) to pull the next keyframe into the closing chunk,
+causing the following fragment to start on a delta frame.
+
+Remove the local fragment_filled downgrade and split-GOP clamp, defer
+late keyframe GOPs at or after fragment_end_pts to the next fragment,
+stop draining once a whole non-intra GOP ending at or after
+fragment_end_pts has been popped, keep EOS streams with queued GOPs
+eligible to decide fragment boundaries, and clear fill flags on
+AGGREGATOR_FLOW_NEED_DATA.
+---
+ mux/isobmff/src/isobmff/fmp4mux/imp.rs | 85 +++++++++++++-------------
+ 1 file changed, 41 insertions(+), 44 deletions(-)
+
+diff --git a/mux/isobmff/src/isobmff/fmp4mux/imp.rs b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+index b2be41e36..ece32ef2e 100644
+--- a/mux/isobmff/src/isobmff/fmp4mux/imp.rs
++++ b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+@@ -2297,29 +2297,25 @@ impl FMP4Mux {
+         let chunk_strategy = get_chunk_strategy(settings);
+ 
+         if chunk_strategy.is_chunk_mode() {
+-            // When fragment_filled is true but all remaining data starts past
+-            // the fragment end, fallback to chunk boundaries so the drain can
+-            // make progress.
+-            let mut fragment_filled = fragment_filled;
+-
+-            // Check if the oldest queued GOP starts at or after fragment end
+-            // PTS. If fragment_filled is true but all remaining data starts
+-            // past the fragment end, this stream has no data within this
+-            // fragment. Fall through to chunk boundaries to avoid stalling
+-            // the drain.
++            // A late keyframe GOP starting at or after fragment_end_pts belongs to the next
++            // fragment, not the closing one.
+             if fragment_filled
+-                && stream
+-                    .queued_gops
+-                    .back()
+-                    .is_some_and(|gop| gop.start_pts >= fragment_end_pts)
++                && !need_new_header
++                && !stream.delta_frames.intra_only()
++                && stream.queued_gops.back().is_some_and(|gop| {
++                    gop.start_pts >= fragment_end_pts
++                        && !gop.buffers.first().is_some_and(|b| {
++                            b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
++                        })
++                })
+             {
+                 gst::trace!(
+                     CAT,
+                     obj = stream.sinkpad,
+-                    "Fragment filled but GOP starts after fragment end PTS {}, falling through to chunk boundaries",
++                    "Fragment filled and oldest GOP is a keyframe at or after fragment end PTS {}, deferring to next fragment",
+                     fragment_end_pts,
+                 );
+-                fragment_filled = false;
++                return Ok(gops);
+             }
+ 
+             let dequeue_end_pts = if let Some(chunk_end_pts) = chunk_end_pts {
+@@ -2344,27 +2340,6 @@ impl FMP4Mux {
+                 chunk_start_pts + settings.chunk_duration.unwrap()
+             };
+ 
+-            // When a finalized split-GOP from a fragment boundary exists with end
+-            // before dequeue_end_pts, restrict the drain to its end to prevent the
+-            // next GOP's data from leaking in.
+-            let dequeue_end_pts = if stream.queued_gops.len() >= 2 {
+-                stream
+-                    .queued_gops
+-                    .iter()
+-                    .filter(|g| {
+-                        g.start_pts == chunk_start_pts
+-                            && g.buffers.first().is_some_and(|b| {
+-                                b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
+-                            })
+-                            && g.end_pts < dequeue_end_pts
+-                    })
+-                    .fold(dequeue_end_pts, |min_end, gop| {
+-                        std::cmp::min(min_end, gop.end_pts)
+-                    })
+-            } else {
+-                dequeue_end_pts
+-            };
+-
+             gst::trace!(
+                 CAT,
+                 obj = stream.sinkpad,
+@@ -2416,7 +2391,14 @@ impl FMP4Mux {
+                             } else {
+                                 gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP");
+                             }
+-                            gops.push(stream.queued_gops.pop_back().unwrap());
++                            let popped = stream.queued_gops.pop_back().unwrap();
++                            let popped_end_pts = popped.end_pts;
++                            gops.push(popped);
++                            if popped_end_pts >= fragment_end_pts
++                                && !stream.delta_frames.intra_only()
++                            {
++                                break;
++                            }
+                         } else {
+                             // GOP extends past the fragment boundary. Split it at
+                             // the fragment end PTS so only data within the fragment
+@@ -2517,7 +2499,12 @@ impl FMP4Mux {
+                     && (gop.final_end_pts || stream.is_eos() || need_new_header)
+                 {
+                     gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
+-                    gops.push(stream.queued_gops.pop_back().unwrap());
++                    let popped = stream.queued_gops.pop_back().unwrap();
++                    let popped_end_pts = popped.end_pts;
++                    gops.push(popped);
++                    if popped_end_pts >= fragment_end_pts && !stream.delta_frames.intra_only() {
++                        break;
++                    }
+                 } else if gop.start_pts >= dequeue_end_pts
+                     || (!gop.final_earliest_pts && !stream.is_eos() && !need_new_header)
+                 {
+@@ -2951,7 +2938,7 @@ impl FMP4Mux {
+                     .streams
+                     .iter()
+                     .find(|s| {
+-                        !s.is_eos()
++                        (!s.is_eos() || !s.queued_gops.is_empty() || all_eos)
+                             && s.queued_gops.back().is_some_and(|gop| {
+                                 gop.start_pts <= fragment_end_pts
+                                 // In chunk mode we might've drained a partial GOP as a chunk after
+@@ -3005,10 +2992,10 @@ impl FMP4Mux {
+                 .display(),
+         );
+ 
+-        for (idx, stream) in state.streams.iter_mut().enumerate() {
+-            let gops = self.drain_buffers_one_stream(
++        for idx in 0..state.streams.len() {
++            let gops = match self.drain_buffers_one_stream(
+                 settings,
+-                stream,
++                &mut state.streams[idx],
+                 state.need_new_header,
+                 timeout,
+                 all_eos,
+@@ -3021,7 +3008,17 @@ impl FMP4Mux {
+                 // inter-frames before an intra-frame anyway.
+                 state.sent_headers && fragment_start,
+                 fragment_filled,
+-            )?;
++            ) {
++                Ok(gops) => gops,
++                Err(err) => {
++                    for s in &mut state.streams {
++                        s.fragment_filled = false;
++                        s.chunk_filled = false;
++                    }
++                    return Err(err);
++                }
++            };
++            let stream = &mut state.streams[idx];
+             stream.fragment_filled = false;
+             stream.chunk_filled = false;
+ 
+-- 
+2.50.1 (Apple Git-155)
+

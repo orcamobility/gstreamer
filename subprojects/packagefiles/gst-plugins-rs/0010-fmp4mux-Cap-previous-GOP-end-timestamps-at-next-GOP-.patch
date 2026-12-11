@@ -1,0 +1,75 @@
+From 53d865a207b8e7f3eb04a07c3fef7512355dc016 Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Fri, 11 Dec 2026 12:06:34 +0530
+Subject: [PATCH 10/15] fmp4mux: Cap previous GOP end timestamps at next GOP
+ start
+
+When the last frame of a GOP had a declared duration slightly exceeding
+the actual interval to the next keyframe (e.g. VUI framerate mismatch or
+RTSP jitter), std::cmp::max(prev_gop.end_pts, pts) let prev_gop.end_pts
+extend past the next keyframe's PTS/DTS. Cap prev_gop.end_pts/end_dts at
+the next GOP's start (never below the last buffer's own PTS/DTS), and
+likewise lower prev_gop.end_pts when an open-GOP B-frame lowers the next
+GOP's earliest_pts.
+---
+ mux/isobmff/src/isobmff/fmp4mux/imp.rs | 37 ++++++++++++++++----------
+ 1 file changed, 23 insertions(+), 14 deletions(-)
+
+diff --git a/mux/isobmff/src/isobmff/fmp4mux/imp.rs b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+index 69f5079ad..0cfb9bb87 100644
+--- a/mux/isobmff/src/isobmff/fmp4mux/imp.rs
++++ b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+@@ -1288,8 +1288,13 @@ impl FMP4Mux {
+                     dts.display(),
+                 );
+ 
+-                prev_gop.end_pts = std::cmp::max(prev_gop.end_pts, pts);
+-                prev_gop.end_dts = std::cmp::max(prev_gop.end_dts, dts);
++                // Cap previous GOP end at the next GOP's start so an overlapping declared
++                // duration on the previous GOP's last frame does not extend past the keyframe.
++                prev_gop.end_pts = prev_gop
++                    .buffers
++                    .last()
++                    .map_or(pts, |b| std::cmp::max(b.pts, pts));
++                prev_gop.end_dts = dts.opt_max(prev_gop.buffers.last().and_then(|b| b.dts));
+ 
+                 if !delta_frames.requires_dts() {
+                     prev_gop.final_end_pts = true;
+@@ -1362,18 +1367,22 @@ impl FMP4Mux {
+                     gop.earliest_pts = pts;
+                     gop.earliest_pts_position = pts_position;
+ 
+-                    if let Some(prev_gop) = stream.queued_gops.get_mut(1)
+-                        && prev_gop.end_pts < pts
+-                    {
+-                        gst::debug!(
+-                            CAT,
+-                            obj = stream.sinkpad,
+-                            "Updating previous GOP starting PTS {} end time from {} to {}",
+-                            pts,
+-                            prev_gop.end_pts,
+-                            pts
+-                        );
+-                        prev_gop.end_pts = pts;
++                    if let Some(prev_gop) = stream.queued_gops.get_mut(1) {
++                        let new_end_pts = prev_gop
++                            .buffers
++                            .last()
++                            .map_or(pts, |b| std::cmp::max(b.pts, pts));
++                        if prev_gop.end_pts != new_end_pts {
++                            gst::debug!(
++                                CAT,
++                                obj = stream.sinkpad,
++                                "Updating previous GOP starting PTS {} end time from {} to {}",
++                                pts,
++                                prev_gop.end_pts,
++                                new_end_pts
++                            );
++                            prev_gop.end_pts = new_end_pts;
++                        }
+                     }
+                 }
+ 
+-- 
+2.50.1 (Apple Git-155)
+
