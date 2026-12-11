@@ -1,0 +1,27 @@
+From 6309b5286ac57b975aafc9af371914600e9f5b20 Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Fri, 11 Dec 2026 12:06:13 +0530
+Subject: [PATCH 08/15] fmp4mux: Fix Stream::earliest_pts assignment typo
+
+The earliest_pts update branch mistakenly assigned stream.end_pts instead
+of stream.earliest_pts, leaving per-stream earliest_pts always None.
+---
+ mux/isobmff/src/isobmff/fmp4mux/imp.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mux/isobmff/src/isobmff/fmp4mux/imp.rs b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+index b20cff13f..5489b1576 100644
+--- a/mux/isobmff/src/isobmff/fmp4mux/imp.rs
++++ b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+@@ -698,7 +698,7 @@ impl FMP4Mux {
+             .earliest_pts
+             .is_none_or(|earliest_pts| earliest_pts > pts)
+         {
+-            stream.end_pts = Some(pts);
++            stream.earliest_pts = Some(pts);
+         }
+ 
+         if stream.end_pts.opt_lt(end_pts).unwrap_or(true) {
+-- 
+2.50.1 (Apple Git-155)
+
