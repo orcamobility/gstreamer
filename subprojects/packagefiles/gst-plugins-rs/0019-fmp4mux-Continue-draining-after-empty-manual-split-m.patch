@@ -1,0 +1,115 @@
+From b7ae2699754085d978b556092e5fa305666ab8d6 Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Mon, 14 Dec 2026 11:21:32 +0530
+Subject: [PATCH 19/21] fmp4mux: Continue draining after empty manual split
+ marker at EOS
+
+When two manual split events land on the same buffer, consuming the
+second marker at index 0 produces no buffers and previously returned
+DrainResult::Done, letting aggregate() finish EOS with queued samples
+still unemitted. Treat manual marker consumption as progress
+(DrainResult::Skipped) and avoid panicking when an individually-EOS
+stream has no pending split marker.
+---
+ mux/isobmff/src/isobmff/fmp4mux/imp.rs | 61 +++++++++++++++++++-------
+ 1 file changed, 45 insertions(+), 16 deletions(-)
+
+diff --git a/mux/isobmff/src/isobmff/fmp4mux/imp.rs b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+index 5c99ded04..fbb2196a9 100644
+--- a/mux/isobmff/src/isobmff/fmp4mux/imp.rs
++++ b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+@@ -2182,17 +2182,17 @@ impl FMP4Mux {
+ 
+         // In manual-split mode, drain everything until the split-now event as requested.
+         if settings.manual_split {
+-            if timeout && !stream.fragment_filled && !stream.chunk_filled && !all_eos {
+-                gst::warning!(
+-                    CAT,
+-                    obj = stream.sinkpad,
+-                    "Timeout in manual-split mode ignored",
+-                );
++            if !stream.fragment_filled && !stream.chunk_filled && !all_eos && !need_new_header {
++                if timeout {
++                    gst::warning!(
++                        CAT,
++                        obj = stream.sinkpad,
++                        "Timeout in manual-split mode ignored",
++                    );
++                }
+                 return Ok(gops);
+             }
+ 
+-            assert!(stream.fragment_filled || stream.chunk_filled || all_eos);
+-
+             if all_eos {
+                 gst::trace!(
+                     CAT,
+@@ -2294,13 +2294,9 @@ impl FMP4Mux {
+             }
+ 
+             // If nothing is queued anymore then drop the first of the pending split-now
+-            // events.
+-            if stream.queued_gops.is_empty() {
+-                if !stream.pending_split_now.is_empty() {
+-                    stream.pending_split_now.remove(0);
+-                } else {
+-                    assert!(all_eos);
+-                }
++            // events if present.
++            if stream.queued_gops.is_empty() && !stream.pending_split_now.is_empty() {
++                stream.pending_split_now.remove(0);
+             }
+ 
+             return Ok(gops);
+@@ -3745,6 +3741,22 @@ impl FMP4Mux {
+         // Loop as long as new chunks can be drained.
+         loop {
+             let prev_chunk_start_pts = state.chunk_start_pts;
++            let manual_markers_before = if settings.manual_split {
++                state
++                    .streams
++                    .iter()
++                    .map(|s| {
++                        s.pending_split_now.len()
++                            + s.queued_gops
++                                .iter()
++                                .flat_map(|g| g.buffers.iter())
++                                .map(|b| b.split_now.len())
++                                .sum::<usize>()
++                    })
++                    .sum::<usize>()
++            } else {
++                0
++            };
+ 
+             // If enough GOPs were queued, drain and create the output fragment or chunk
+             let res = self.drain_one_chunk(state, settings, timeout, all_eos, upstream_events);
+@@ -3772,7 +3784,24 @@ impl FMP4Mux {
+             // If nothing can be drained anymore then break the loop, unless we advanced
+             // past an empty gap chunk and can immediately continue draining.
+             if buffer_list.is_none() {
+-                if !state.need_new_header && state.chunk_start_pts != prev_chunk_start_pts {
++                let consumed_manual_split = settings.manual_split && {
++                    let manual_markers_after = state
++                        .streams
++                        .iter()
++                        .map(|s| {
++                            s.pending_split_now.len()
++                                + s.queued_gops
++                                    .iter()
++                                    .flat_map(|g| g.buffers.iter())
++                                    .map(|b| b.split_now.len())
++                                    .sum::<usize>()
++                        })
++                        .sum::<usize>();
++                    manual_markers_after < manual_markers_before
++                };
++                if !state.need_new_header
++                    && (state.chunk_start_pts != prev_chunk_start_pts || consumed_manual_split)
++                {
+                     let fragment_start_pts = state.fragment_start_pts;
+                     let fragment_end_pts = state.fragment_end_pts;
+                     let chunk_start_pts = state.chunk_start_pts;
+-- 
+2.50.1 (Apple Git-155)
+
