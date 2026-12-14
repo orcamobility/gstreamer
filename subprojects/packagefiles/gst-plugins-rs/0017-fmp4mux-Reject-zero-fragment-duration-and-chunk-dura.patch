@@ -1,0 +1,35 @@
+From a928359c7f6971b2032b5524e2c852fb8fc946da Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Mon, 14 Dec 2026 11:21:01 +0530
+Subject: [PATCH 17/21] fmp4mux: Reject zero fragment-duration and
+ chunk-duration
+
+A zero fragment-duration or chunk-duration allows non-progressing drain
+windows where dequeue_end == chunk_start. Require a minimum of 1ns
+(u64::MAX / ClockTime::NONE continues to mean no chunking).
+---
+ mux/isobmff/src/isobmff/fmp4mux/imp.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/mux/isobmff/src/isobmff/fmp4mux/imp.rs b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+index 2aef13e7b..05e3a878b 100644
+--- a/mux/isobmff/src/isobmff/fmp4mux/imp.rs
++++ b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+@@ -4472,12 +4472,14 @@ impl ObjectImpl for FMP4Mux {
+                 glib::ParamSpecUInt64::builder("fragment-duration")
+                     .nick("Fragment Duration")
+                     .blurb("Duration for each FMP4 fragment in nanoseconds")
++                    .minimum(1)
+                     .default_value(DEFAULT_FRAGMENT_DURATION.nseconds())
+                     .mutable_ready()
+                     .build(),
+                 glib::ParamSpecUInt64::builder("chunk-duration")
+                     .nick("Chunk Duration")
+                     .blurb("Duration for each FMP4 chunk (default = no chunks)")
++                    .minimum(1)
+                     .default_value(u64::MAX)
+                     .mutable_ready()
+                     .build(),
+-- 
+2.50.1 (Apple Git-155)
+

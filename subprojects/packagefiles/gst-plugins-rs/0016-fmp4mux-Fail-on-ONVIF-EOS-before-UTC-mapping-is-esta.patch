@@ -1,0 +1,41 @@
+From 3b5014765e6e6ded5cd10e2b18ad69aba5bbbbfc Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Mon, 14 Dec 2026 11:20:53 +0530
+Subject: [PATCH 16/21] fmp4mux: Fail on ONVIF EOS before UTC mapping is
+ established
+
+When an ONVIF stream reaches pad EOS while pre_queue still holds buffers
+without any UTC reference timestamp, Stream::is_eos() stays false so the
+stream could wait forever for another buffer that will never arrive.
+Return an error from peek_buffer() once the pad is EOS with an unresolved
+ONVIF pre_queue.
+---
+ mux/isobmff/src/isobmff/fmp4mux/imp.rs | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/mux/isobmff/src/isobmff/fmp4mux/imp.rs b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+index 89297682b..2aef13e7b 100644
+--- a/mux/isobmff/src/isobmff/fmp4mux/imp.rs
++++ b/mux/isobmff/src/isobmff/fmp4mux/imp.rs
+@@ -661,6 +661,18 @@ impl FMP4Mux {
+ 
+         // Pop buffer here, it will be stored in the pre-queue after calculating its timestamps
+         let Some(mut buffer) = stream.sinkpad.pop_buffer() else {
++            if self.obj().class().as_ref().variant == Variant::FragmentedONVIF
++                && stream.running_time_utc_time_mapping.is_none()
++                && !stream.pre_queue.is_empty()
++                && stream.sinkpad.is_eos()
++            {
++                gst::error!(
++                    CAT,
++                    obj = stream.sinkpad,
++                    "Got EOS before receiving any UTC reference timestamp"
++                );
++                return Err(gst::FlowError::Error);
++            }
+             return Ok(None);
+         };
+         Self::check_buffer(&mut buffer, stream)?;
+-- 
+2.50.1 (Apple Git-155)
+
