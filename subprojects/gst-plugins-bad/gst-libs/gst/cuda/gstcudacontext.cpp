@@ -688,7 +688,11 @@ gst_cuda_context_get_memory_pool (GstCudaContext * ctx)
 
     if (gst_cuda_context_push (ctx)) {
       if (gst_cuda_result (CuMemPoolCreate (&created, &props))) {
-        guint64 threshold = 256ULL * 1024 * 1024;
+        /* Keep reserved chunks in the pool instead of trimming back to the OS
+         * on every stream sync; trimming below the active working set causes
+         * repeated page-table unmap/remap lock convoys across streams. Callers
+         * that want a lower cap can tune it via gst_cuda_memory_pool_set_release_threshold(). */
+        guint64 threshold = G_MAXUINT64;
         int allow_internal_deps = 0;
 
         gst_cuda_result (CuMemPoolSetAttribute (created,
