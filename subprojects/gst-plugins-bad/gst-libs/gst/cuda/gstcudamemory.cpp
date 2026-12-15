@@ -383,10 +383,21 @@ gst_cuda_allocator_free (GstAllocator * allocator, GstMemory * memory)
   GstCudaMemoryPrivate *priv = mem->priv;
 
   gst_cuda_context_push (mem->context);
-  /* Finish any pending operations before freeing */
+  /* cuMemFreeAsync is ordered after pending work on the memory's
+   * stream. Other resources may require synchronous destruction. */
   if (priv->stream && priv->saw_io &&
       GST_MEMORY_FLAG_IS_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC)) {
-    CuStreamSynchronize (gst_cuda_stream_get_handle (priv->stream));
+    gboolean need_sync = !priv->stream_ordred_alloc || priv->notify ||
+        priv->staging || !priv->token_map.empty () || !priv->data ||
+        priv->alloc_method == GST_CUDA_MEMORY_ALLOC_MMAP;
+
+    for (guint i = 0; !need_sync && i < GST_VIDEO_MAX_PLANES; i++) {
+      if (priv->texture[i][0] || priv->texture[i][1])
+        need_sync = TRUE;
+    }
+
+    if (need_sync)
+      CuStreamSynchronize (gst_cuda_stream_get_handle (priv->stream));
   }
 
   priv->token_map.clear ();

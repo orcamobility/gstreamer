@@ -917,6 +917,7 @@ gst_cuda_memory_copy_upload_pinned (GstCudaMemoryCopy * self,
   gsize plane_heights[GST_VIDEO_MAX_PLANES];
   gsize total_bytes = 0;
   CUstream cu_stream = NULL;
+  GstCudaStream *out_stream;
   gboolean ret = FALSE;
 
   if (!gst_video_frame_map (&in_frame, in_info, inbuf, GST_MAP_READ))
@@ -994,7 +995,11 @@ gst_cuda_memory_copy_upload_pinned (GstCudaMemoryCopy * self,
     return FALSE;
   }
 
-  if (ctrans->stream)
+  out_stream = gst_cuda_memory_get_stream (GST_CUDA_MEMORY_CAST (
+          gst_buffer_peek_memory (outbuf, 0)));
+  if (out_stream)
+    cu_stream = gst_cuda_stream_get_handle (out_stream);
+  else if (ctrans->stream)
     cu_stream = gst_cuda_stream_get_handle (ctrans->stream);
 
   ret = TRUE;
