@@ -54,6 +54,14 @@ GST_CUDA_API
 CUmemoryPool        gst_cuda_memory_pool_get_handle (GstCudaMemoryPool * pool);
 
 GST_CUDA_API
+gboolean            gst_cuda_memory_pool_set_release_threshold (GstCudaMemoryPool * pool,
+                                                                guint64 threshold);
+
+GST_CUDA_API
+gboolean            gst_cuda_memory_pool_get_release_threshold (GstCudaMemoryPool * pool,
+                                                                guint64 * threshold);
+
+GST_CUDA_API
 GstCudaMemoryPool * gst_cuda_memory_pool_ref (GstCudaMemoryPool * pool);
 
 GST_CUDA_API

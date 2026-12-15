@@ -59,6 +59,9 @@ gboolean      gst_cuda_memory_is_from_fixed_pool (GstMemory * mem);
 GST_CUDA_API
 gboolean      gst_cuda_memory_is_stream_ordered (GstMemory * mem);
 
+GstCudaMemoryPool * gst_cuda_memory_pool_new_wrapped (GstCudaContext * context,
+                                                      CUmemoryPool handle);
+
 gpointer      gst_cuda_get_win32_handle_metadata (void);
 
 G_END_DECLS

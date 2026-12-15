@@ -75,6 +75,8 @@ struct _GstCudaContextPrivate
   GHashTable *accessible_peer;
   gboolean owns_context;
 
+  CUmemoryPool default_mem_pool;
+
   GMutex lock;
 };
 
@@ -513,6 +515,14 @@ gst_cuda_context_finalize (GObject * object)
   GstCudaContext *context = GST_CUDA_CONTEXT_CAST (object);
   GstCudaContextPrivate *priv = context->priv;
 
+  if (priv->default_mem_pool && priv->context) {
+    if (gst_cuda_context_push (context)) {
+      gst_cuda_result (CuMemPoolDestroy (priv->default_mem_pool));
+      gst_cuda_context_pop (nullptr);
+    }
+    priv->default_mem_pool = nullptr;
+  }
+
   if (priv->context && priv->owns_context) {
     GST_DEBUG_OBJECT (context, "Destroying CUDA context %p", priv->context);
     gst_cuda_result (CuCtxDestroy (priv->context));
@@ -636,6 +646,68 @@ gst_cuda_context_get_texture_alignment (GstCudaContext * ctx)
   g_return_val_if_fail (GST_IS_CUDA_CONTEXT (ctx), 0);
 
   return ctx->priv->tex_align;
+}
+
+/**
+ * gst_cuda_context_get_memory_pool:
+ * @ctx: a #GstCudaContext
+ *
+ * Returns a #GstCudaMemoryPool backed by a CUDA memory pool owned by @ctx and
+ * shared across all stream-ordered allocators using @ctx. The underlying
+ * `CUmemoryPool` is lazily created on first call if the device supports
+ * stream-ordered allocation, with a non-zero release threshold and internal
+ * cross-stream reuse dependencies disabled to avoid coupling latency across
+ * independent pipelines.
+ *
+ * Returns: (transfer full) (nullable): a #GstCudaMemoryPool or %NULL if
+ * stream-ordered allocation is not supported
+ *
+ * Since: 1.30
+ */
+GstCudaMemoryPool *
+gst_cuda_context_get_memory_pool (GstCudaContext * ctx)
+{
+  GstCudaContextPrivate *priv;
+  CUmemoryPool handle;
+
+  g_return_val_if_fail (GST_IS_CUDA_CONTEXT (ctx), nullptr);
+
+  priv = ctx->priv;
+  if (!priv->stream_ordered_alloc_supported)
+    return nullptr;
+
+  g_mutex_lock (&priv->lock);
+  if (!priv->default_mem_pool) {
+    CUmemPoolProps props = { };
+    CUmemoryPool created = nullptr;
+
+    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.handleTypes = CU_MEM_HANDLE_TYPE_NONE;
+    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    props.location.id = priv->device_id;
+
+    if (gst_cuda_context_push (ctx)) {
+      if (gst_cuda_result (CuMemPoolCreate (&created, &props))) {
+        guint64 threshold = 256ULL * 1024 * 1024;
+        int allow_internal_deps = 0;
+
+        gst_cuda_result (CuMemPoolSetAttribute (created,
+                CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
+        gst_cuda_result (CuMemPoolSetAttribute (created,
+                CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES,
+                &allow_internal_deps));
+        priv->default_mem_pool = created;
+      }
+      gst_cuda_context_pop (nullptr);
+    }
+  }
+  handle = priv->default_mem_pool;
+  g_mutex_unlock (&priv->lock);
+
+  if (!handle)
+    return nullptr;
+
+  return gst_cuda_memory_pool_new_wrapped (ctx, handle);
 }
 
 /**
