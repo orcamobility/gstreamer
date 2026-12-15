@@ -148,6 +148,148 @@ GST_START_TEST (test_free_buffer_after_deactivate)
 
 GST_END_TEST;
 
+GST_START_TEST (test_stream_ordered_pool_no_idle_retention)
+{
+  gboolean supported = FALSE;
+  GstCudaStream *stream;
+  GstCudaMemoryPool *mem_pool;
+  GstVideoInfo info;
+  GstCaps *caps;
+  GstBufferPool *pool;
+  GstStructure *config;
+  GstBuffer *buffers[3] = { NULL, NULL, NULL };
+  GstBufferPoolAcquireParams params = { 0, };
+  guint64 used_bytes = 1;
+
+  params.flags = GST_BUFFER_POOL_ACQUIRE_FLAG_DONTWAIT;
+
+  g_object_get (context, "stream-ordered-alloc", &supported, NULL);
+  if (!supported)
+    return;
+
+  stream = gst_cuda_stream_new (context);
+  fail_unless (stream);
+
+  mem_pool = gst_cuda_context_get_memory_pool (context);
+  fail_unless (mem_pool);
+
+  gst_video_info_set_format (&info, GST_VIDEO_FORMAT_NV12, 640, 480);
+  caps = gst_video_info_to_caps (&info);
+  fail_unless (caps);
+
+  pool = gst_cuda_buffer_pool_new (context);
+  fail_unless (pool);
+
+  config = gst_buffer_pool_get_config (pool);
+  gst_buffer_pool_config_set_params (config, caps, info.size, 0, 2);
+  gst_buffer_pool_config_set_cuda_stream (config, stream);
+  gst_buffer_pool_config_set_cuda_stream_ordered_alloc (config, TRUE);
+  gst_caps_unref (caps);
+
+  fail_unless (gst_buffer_pool_set_config (pool, config));
+  fail_unless (gst_buffer_pool_set_active (pool, TRUE));
+
+  fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffers[0],
+          NULL), GST_FLOW_OK);
+  fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffers[1],
+          NULL), GST_FLOW_OK);
+  /* max_buffers=2 backpressure must still be enforced */
+  fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffers[2],
+          &params), GST_FLOW_EOS);
+
+  /* Release both buffers while pool stays active; idle VRAM must return to CUDA */
+  gst_buffer_unref (buffers[0]);
+  gst_buffer_unref (buffers[1]);
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuStreamSynchronize (
+          gst_cuda_stream_get_handle (stream))));
+  fail_unless (gst_cuda_result (CuMemPoolGetAttribute (
+          gst_cuda_memory_pool_get_handle (mem_pool),
+          CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &used_bytes)));
+  gst_cuda_context_pop (NULL);
+
+  fail_unless_equals_uint64 (used_bytes, 0);
+
+  fail_unless (gst_buffer_pool_set_active (pool, FALSE));
+  gst_object_unref (pool);
+  gst_cuda_memory_pool_unref (mem_pool);
+  gst_cuda_stream_unref (stream);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_context_shared_memory_pool)
+{
+  gboolean supported = FALSE;
+  GstCudaContext *local_ctx;
+  GstCudaMemoryPool *pool1;
+  GstCudaMemoryPool *pool2;
+  guint64 threshold = 0;
+  gboolean ctx_finalized = FALSE;
+
+  g_object_get (context, "stream-ordered-alloc", &supported, NULL);
+  if (!supported)
+    return;
+
+  local_ctx = gst_cuda_context_new (0);
+  fail_unless (local_ctx);
+  g_object_set_qdata_full (G_OBJECT (local_ctx), memory_tester_quark,
+      &ctx_finalized, (GDestroyNotify) allocator_finalize_cb);
+
+  pool1 = gst_cuda_context_get_memory_pool (local_ctx);
+  pool2 = gst_cuda_context_get_memory_pool (local_ctx);
+  fail_unless (pool1);
+  fail_unless (pool2);
+  fail_unless (gst_cuda_memory_pool_get_handle (pool1) ==
+      gst_cuda_memory_pool_get_handle (pool2));
+
+  fail_unless (gst_cuda_memory_pool_set_release_threshold (pool1,
+          64ULL * 1024 * 1024));
+  fail_unless (gst_cuda_memory_pool_get_release_threshold (pool2, &threshold));
+  fail_unless_equals_uint64 (threshold, 64ULL * 1024 * 1024);
+
+  gst_cuda_memory_pool_unref (pool1);
+  gst_cuda_memory_pool_unref (pool2);
+
+  /* Ensure no reference cycle between GstCudaContext and GstCudaMemoryPool */
+  gst_object_unref (local_ctx);
+  fail_unless (ctx_finalized);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_stream_dependency)
+{
+  gboolean supported = FALSE;
+  GstCudaStream *stream_a;
+  GstCudaStream *stream_b;
+  GstVideoInfo info;
+  GstMemory *mem;
+
+  g_object_get (context, "stream-ordered-alloc", &supported, NULL);
+  if (!supported)
+    return;
+
+  stream_a = gst_cuda_stream_new (context);
+  stream_b = gst_cuda_stream_new (context);
+  fail_unless (stream_a && stream_b);
+
+  gst_video_info_set_format (&info, GST_VIDEO_FORMAT_NV12, 320, 240);
+  mem = gst_cuda_allocator_alloc_stream_ordered (NULL, context, stream_a,
+      &info);
+  fail_unless (mem);
+
+  fail_unless (gst_cuda_memory_add_stream_dependency (GST_CUDA_MEMORY_CAST (mem),
+          stream_b));
+
+  gst_memory_unref (mem);
+  gst_cuda_stream_unref (stream_b);
+  gst_cuda_stream_unref (stream_a);
+}
+
+GST_END_TEST;
+
 static gboolean
 check_cuda_device (void)
 {
@@ -182,6 +324,9 @@ cudamemory_suite (void)
 
   tcase_add_test (tc_chain, test_free_active_allocator);
   tcase_add_test (tc_chain, test_free_buffer_after_deactivate);
+  tcase_add_test (tc_chain, test_stream_ordered_pool_no_idle_retention);
+  tcase_add_test (tc_chain, test_context_shared_memory_pool);
+  tcase_add_test (tc_chain, test_stream_dependency);
 
   return s;
 }

@@ -90,5 +90,8 @@ gboolean         gst_cuda_context_can_access_peer (GstCudaContext * ctx,
 GST_CUDA_API
 gint64           gst_cuda_context_find_dxgi_adapter_luid (CUdevice cuda_device);
 
+GST_CUDA_API
+GstCudaMemoryPool * gst_cuda_context_get_memory_pool (GstCudaContext * ctx) G_GNUC_WARN_UNUSED_RESULT;
+
 G_END_DECLS
 

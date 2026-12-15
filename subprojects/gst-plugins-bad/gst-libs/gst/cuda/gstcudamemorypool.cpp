@@ -72,6 +72,7 @@ G_DEFINE_BOXED_TYPE_WITH_CODE (GstCudaMemoryPool, gst_cuda_memory_pool,
 struct _GstCudaMemoryPoolPrivate
 {
   CUmemoryPool handle;
+  gboolean owns_handle;
 };
 
 static void
@@ -80,7 +81,7 @@ _gst_cuda_memory_pool_free (GstCudaMemoryPool * self)
   auto priv = self->priv;
 
   if (self->context) {
-    if (priv->handle) {
+    if (priv->handle && priv->owns_handle) {
       gst_cuda_context_push (self->context);
       CuMemPoolDestroy (priv->handle);
       gst_cuda_context_pop (nullptr);
@@ -143,6 +144,28 @@ gst_cuda_memory_pool_new (GstCudaContext * context,
   self->context = (GstCudaContext *) gst_object_ref (context);
   self->priv = g_new0 (GstCudaMemoryPoolPrivate, 1);
   self->priv->handle = handle;
+  self->priv->owns_handle = TRUE;
+
+  gst_mini_object_init (GST_MINI_OBJECT_CAST (self), 0,
+      GST_TYPE_CUDA_MEMORY_POOL, nullptr, nullptr,
+      (GstMiniObjectFreeFunction) _gst_cuda_memory_pool_free);
+
+  return self;
+}
+
+GstCudaMemoryPool *
+gst_cuda_memory_pool_new_wrapped (GstCudaContext * context, CUmemoryPool handle)
+{
+  GstCudaMemoryPool *self;
+
+  g_return_val_if_fail (GST_IS_CUDA_CONTEXT (context), nullptr);
+  g_return_val_if_fail (handle != nullptr, nullptr);
+
+  self = g_new0 (GstCudaMemoryPool, 1);
+  self->context = (GstCudaContext *) gst_object_ref (context);
+  self->priv = g_new0 (GstCudaMemoryPoolPrivate, 1);
+  self->priv->handle = handle;
+  self->priv->owns_handle = FALSE;
 
   gst_mini_object_init (GST_MINI_OBJECT_CAST (self), 0,
       GST_TYPE_CUDA_MEMORY_POOL, nullptr, nullptr,
@@ -167,6 +190,66 @@ gst_cuda_memory_pool_get_handle (GstCudaMemoryPool * pool)
   g_return_val_if_fail (GST_IS_CUDA_MEMORY_POOL (pool), nullptr);
 
   return pool->priv->handle;
+}
+
+/**
+ * gst_cuda_memory_pool_set_release_threshold:
+ * @pool: a #GstCudaMemoryPool
+ * @threshold: release threshold in bytes (`CU_MEMPOOL_ATTR_RELEASE_THRESHOLD`)
+ *
+ * Configures the amount of reserved memory in bytes that @pool holds onto
+ * before trying to release memory back to the OS.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_cuda_memory_pool_set_release_threshold (GstCudaMemoryPool * pool,
+    guint64 threshold)
+{
+  gboolean ret;
+
+  g_return_val_if_fail (GST_IS_CUDA_MEMORY_POOL (pool), FALSE);
+
+  if (!gst_cuda_context_push (pool->context))
+    return FALSE;
+
+  ret = gst_cuda_result (CuMemPoolSetAttribute (pool->priv->handle,
+          CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
+  gst_cuda_context_pop (nullptr);
+
+  return ret;
+}
+
+/**
+ * gst_cuda_memory_pool_get_release_threshold:
+ * @pool: a #GstCudaMemoryPool
+ * @threshold: (out): location to store the release threshold in bytes
+ *
+ * Queries the current `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` of @pool.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_cuda_memory_pool_get_release_threshold (GstCudaMemoryPool * pool,
+    guint64 * threshold)
+{
+  gboolean ret;
+
+  g_return_val_if_fail (GST_IS_CUDA_MEMORY_POOL (pool), FALSE);
+  g_return_val_if_fail (threshold != nullptr, FALSE);
+
+  if (!gst_cuda_context_push (pool->context))
+    return FALSE;
+
+  ret = gst_cuda_result (CuMemPoolGetAttribute (pool->priv->handle,
+          CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, threshold));
+  gst_cuda_context_pop (nullptr);
+
+  return ret;
 }
 
 /**
