@@ -197,7 +197,8 @@ GST_START_TEST (test_stream_ordered_pool_no_idle_retention)
   fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffers[2],
           &params), GST_FLOW_EOS);
 
-  /* Release both buffers while pool stays active; idle VRAM must return to CUDA */
+  /* Release both buffers while pool stays active; the burst buffer must return
+   * to CUDA immediately, leaving at most the single reusable reserve buffer. */
   gst_buffer_unref (buffers[0]);
   gst_buffer_unref (buffers[1]);
 
@@ -209,9 +210,22 @@ GST_START_TEST (test_stream_ordered_pool_no_idle_retention)
           CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &used_bytes)));
   gst_cuda_context_pop (NULL);
 
+  fail_unless (used_bytes > 0);
+  fail_unless (used_bytes < 2 * info.size);
+
+  /* Deactivating the pool must release the single reserved buffer back to CUDA */
+  fail_unless (gst_buffer_pool_set_active (pool, FALSE));
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuStreamSynchronize (
+          gst_cuda_stream_get_handle (stream))));
+  fail_unless (gst_cuda_result (CuMemPoolGetAttribute (
+          gst_cuda_memory_pool_get_handle (mem_pool),
+          CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &used_bytes)));
+  gst_cuda_context_pop (NULL);
+
   fail_unless_equals_uint64 (used_bytes, 0);
 
-  fail_unless (gst_buffer_pool_set_active (pool, FALSE));
   gst_object_unref (pool);
   gst_cuda_memory_pool_unref (mem_pool);
   gst_cuda_stream_unref (stream);

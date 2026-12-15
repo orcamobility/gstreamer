@@ -198,7 +198,9 @@ gst_cuda_buffer_pool_set_config (GstBufferPool * pool, GstStructure * config)
       GST_VIDEO_INFO_SIZE (&cmem->info), min_buffers, max_buffers);
 
   priv->info = info;
-  priv->min_buffers = min_buffers;
+  /* Keep one reusable buffer per active pool to avoid per-frame alloc/free
+   * driver churn without requesting preallocation when min_buffers is 0. */
+  priv->min_buffers = MAX (min_buffers, 1u);
 
   gst_memory_unref (mem);
 
@@ -267,11 +269,12 @@ gst_cuda_buffer_pool_release_buffer (GstBufferPool * pool, GstBuffer * buffer)
   GstCudaBufferPool *self = GST_CUDA_BUFFER_POOL_CAST (pool);
   GstCudaBufferPoolPrivate *priv = self->priv;
 
-  /* For stream-ordered allocations, discard buffers above the negotiated
-   * min_buffers reserve so GstCudaPoolAllocator returns the device memory to
-   * CUDA's memory pool immediately instead of hoarding idle VRAM per pool.
-   * Chaining up through the base discard path preserves max_buffers
-   * backpressure, flushing, and waiter wakeups. */
+  /* For stream-ordered allocations, discard buffers above the reserve
+   * (max(min_buffers, 1)) so GstCudaPoolAllocator returns burst device memory
+   * to CUDA's memory pool immediately instead of hoarding idle VRAM per pool,
+   * while still keeping one reusable buffer per active pool to avoid per-frame
+   * alloc/free driver churn. Chaining up through the base discard path
+   * preserves max_buffers backpressure, flushing, and waiter wakeups. */
   if (gst_buffer_n_memory (buffer) == 1 &&
       gst_cuda_memory_is_stream_ordered (gst_buffer_peek_memory (buffer, 0))) {
     if (priv->min_buffers == 0) {
