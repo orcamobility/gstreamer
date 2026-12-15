@@ -760,6 +760,66 @@ gst_cuda_memory_sync (GstCudaMemory * mem)
   }
 }
 
+/**
+ * gst_cuda_memory_add_stream_dependency:
+ * @mem: a #GstCudaMemory
+ * @stream: a #GstCudaStream
+ *
+ * Orders @mem's owning CUDA stream after all work currently queued on @stream
+ * using a CUDA event. This ensures that a subsequent stream-ordered free
+ * (`cuMemFreeAsync`) on @mem's stream cannot recycle the device memory while
+ * @stream is still reading from it.
+ *
+ * If @mem has no owning stream or @stream is the same as @mem's stream, this
+ * function is a no-op and returns %TRUE.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_cuda_memory_add_stream_dependency (GstCudaMemory * mem,
+    GstCudaStream * stream)
+{
+  GstCudaMemoryPrivate *priv;
+  CUstream mem_stream_handle;
+  CUstream src_stream_handle;
+  CUevent event = nullptr;
+  gboolean ret = FALSE;
+
+  g_return_val_if_fail (gst_is_cuda_memory ((GstMemory *) mem), FALSE);
+  g_return_val_if_fail (GST_IS_CUDA_STREAM (stream), FALSE);
+
+  priv = mem->priv;
+  if (!priv->stream || priv->stream == stream)
+    return TRUE;
+
+  mem_stream_handle = gst_cuda_stream_get_handle (priv->stream);
+  src_stream_handle = gst_cuda_stream_get_handle (stream);
+  if (!mem_stream_handle || mem_stream_handle == src_stream_handle)
+    return TRUE;
+
+  if (!gst_cuda_context_push (mem->context))
+    return FALSE;
+
+  if (gst_cuda_result (CuEventCreate (&event, CU_EVENT_DISABLE_TIMING))) {
+    if (gst_cuda_result (CuEventRecord (event, src_stream_handle)) &&
+        gst_cuda_result (CuStreamWaitEvent (mem_stream_handle, event, 0))) {
+      ret = TRUE;
+    }
+    gst_cuda_result (CuEventDestroy (event));
+  }
+
+  if (!ret) {
+    /* Fallback to synchronizing the consuming stream on CPU */
+    ret = gst_cuda_result (CuStreamSynchronize (src_stream_handle));
+  }
+
+  gst_cuda_context_pop (nullptr);
+
+  return ret;
+}
+
 typedef struct _TextureFormat
 {
   GstVideoFormat format;
@@ -1783,6 +1843,16 @@ gst_cuda_memory_release (GstMiniObject * object)
 
   alloc = GST_CUDA_POOL_ALLOCATOR (mem->allocator);
 
+  /* For stream-ordered allocations, return the memory directly to CUDA's
+   * memory pool via cuMemFreeAsync() instead of caching it in a private
+   * per-allocator queue so idle VRAM can be shared across pipelines. */
+  if (gst_cuda_memory_is_stream_ordered (mem)) {
+    GST_MINI_OBJECT_CAST (mem)->dispose = nullptr;
+    g_atomic_int_add (&alloc->priv->cur_mems, -1);
+    dec_outstanding (alloc);
+    return TRUE;
+  }
+
   /* return the memory to the allocator */
   gst_memory_ref (mem);
   gst_cuda_pool_allocator_release_memory (alloc, mem);
@@ -1836,23 +1906,27 @@ gst_cuda_pool_allocator_acquire_memory_internal (GstCudaPoolAllocator * self,
     if (G_UNLIKELY (GST_CUDA_POOL_ALLOCATOR_IS_FLUSHING (self)))
       goto flushing;
 
-    /* try to get a memory from the queue */
-    *memory = (GstMemory *) gst_atomic_queue_pop (priv->queue);
-    if (G_LIKELY (*memory)) {
-      while (!gst_poll_read_control (priv->poll)) {
-        if (errno == EWOULDBLOCK) {
-          /* We put the memory into the queue but did not finish writing control
-           * yet, let's wait a bit and retry */
-          g_thread_yield ();
-          continue;
-        } else {
-          /* Critical error but GstPoll already complained */
-          break;
+    /* Stream-ordered memories are returned directly to CUDA on release,
+     * so bypass the local queue and allocate from the CUDA memory pool. */
+    if (!priv->stream_ordered_alloc || !self->stream) {
+      /* try to get a memory from the queue */
+      *memory = (GstMemory *) gst_atomic_queue_pop (priv->queue);
+      if (G_LIKELY (*memory)) {
+        while (!gst_poll_read_control (priv->poll)) {
+          if (errno == EWOULDBLOCK) {
+            /* We put the memory into the queue but did not finish writing control
+             * yet, let's wait a bit and retry */
+            g_thread_yield ();
+            continue;
+          } else {
+            /* Critical error but GstPoll already complained */
+            break;
+          }
         }
+        result = GST_FLOW_OK;
+        GST_LOG_OBJECT (self, "acquired memory %p", *memory);
+        break;
       }
-      result = GST_FLOW_OK;
-      GST_LOG_OBJECT (self, "acquired memory %p", *memory);
-      break;
     }
 
     /* no memory, try to allocate some more */

@@ -180,6 +180,8 @@ typedef struct _GstNvCodecCudaVTable
   CUresult (CUDAAPI * CuEventDestroy) (CUevent hEvent);
   CUresult (CUDAAPI * CuEventRecord) (CUevent hEvent, CUstream hStream);
   CUresult (CUDAAPI * CuEventSynchronize) (CUevent hEvent);
+  CUresult (CUDAAPI * CuStreamWaitEvent) (CUstream hStream, CUevent hEvent,
+      unsigned int Flags);
 
   CUresult (CUDAAPI * CuIpcGetEventHandle) (CUipcEventHandle *pHandle,
       CUevent event);
@@ -456,6 +458,7 @@ gst_cuda_load_library_once_func (void)
   LOAD_SYMBOL (cuEventDestroy, CuEventDestroy);
   LOAD_SYMBOL (cuEventRecord, CuEventRecord);
   LOAD_SYMBOL (cuEventSynchronize, CuEventSynchronize);
+  LOAD_SYMBOL (cuStreamWaitEvent, CuStreamWaitEvent);
 
   LOAD_SYMBOL (cuIpcGetEventHandle, CuIpcGetEventHandle);
   LOAD_SYMBOL (cuIpcOpenEventHandle, CuIpcOpenEventHandle);
@@ -1018,6 +1021,14 @@ CuEventSynchronize (CUevent hEvent)
   g_assert (gst_cuda_vtable.CuEventSynchronize);
 
   return gst_cuda_vtable.CuEventSynchronize (hEvent);
+}
+
+CUresult CUDAAPI
+CuStreamWaitEvent (CUstream hStream, CUevent hEvent, unsigned int Flags)
+{
+  g_assert (gst_cuda_vtable.CuStreamWaitEvent);
+
+  return gst_cuda_vtable.CuStreamWaitEvent (hStream, hEvent, Flags);
 }
 
 CUresult CUDAAPI
