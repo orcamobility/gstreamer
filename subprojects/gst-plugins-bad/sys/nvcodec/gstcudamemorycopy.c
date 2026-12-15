@@ -773,6 +773,12 @@ gst_cuda_memory_copy_decide_allocation (GstBaseTransform * trans,
   config = gst_buffer_pool_get_config (pool);
   gst_buffer_pool_config_add_option (config, GST_BUFFER_POOL_OPTION_VIDEO_META);
   gst_buffer_pool_config_set_params (config, outcaps, size, min, max);
+  if (need_cuda && ctrans->stream) {
+    GstCudaStream *stream = gst_buffer_pool_config_get_cuda_stream (config);
+    if (!stream)
+      gst_buffer_pool_config_set_cuda_stream (config, ctrans->stream);
+    gst_clear_cuda_stream (&stream);
+  }
   gst_buffer_pool_set_config (pool, config);
 
   /* Get updated size by cuda buffer pool */

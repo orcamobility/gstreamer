@@ -1614,6 +1614,15 @@ gst_cuda_base_convert_transform (GstBaseTransform * trans,
     gst_cuda_context_push (btrans->context);
     CuStreamSynchronize (gst_cuda_stream_get_handle (selected_stream));
     gst_cuda_context_pop (NULL);
+  } else if (in_stream && in_stream != selected_stream) {
+    /* Conversion ran asynchronously on selected_stream reading in_cmem.
+     * Order in_stream after selected_stream even on partial failure so a
+     * stream-ordered free on in_stream cannot recycle in_cmem while any
+     * submitted kernel on selected_stream is still reading it. */
+    if (!gst_cuda_memory_add_stream_dependency (in_cmem, selected_stream)) {
+      GST_ERROR_OBJECT (self, "Failed to add cross-stream dependency");
+      ret = GST_FLOW_ERROR;
+    }
   }
 
   gst_video_frame_unmap (&out_frame);
