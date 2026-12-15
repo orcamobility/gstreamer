@@ -230,6 +230,11 @@ GST_CUDA_API
 CUresult CUDAAPI CuEventSynchronize  (CUevent hEvent);
 
 GST_CUDA_API
+CUresult CUDAAPI CuStreamWaitEvent   (CUstream hStream,
+                                      CUevent hEvent,
+                                      unsigned int Flags);
+
+GST_CUDA_API
 CUresult CUDAAPI CuIpcGetEventHandle (CUipcEventHandle *pHandle,
                                       CUevent event);
 

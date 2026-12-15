@@ -34,6 +34,10 @@ struct _GstCudaBufferPoolPrivate
   GstCudaPoolAllocator *alloc;
   GstCudaMemoryAllocMethod alloc_method;
   CUmemAllocationProp prop;
+  guint min_buffers;
+  GMutex lock;
+  gint cur_buffers;
+  gint pending_discards;
 };
 
 #define gst_cuda_buffer_pool_parent_class parent_class
@@ -194,6 +198,7 @@ gst_cuda_buffer_pool_set_config (GstBufferPool * pool, GstStructure * config)
       GST_VIDEO_INFO_SIZE (&cmem->info), min_buffers, max_buffers);
 
   priv->info = info;
+  priv->min_buffers = min_buffers;
 
   gst_memory_unref (mem);
 
@@ -230,8 +235,61 @@ gst_cuda_buffer_pool_alloc (GstBufferPool * pool, GstBuffer ** buffer,
       cmem->info.offset, cmem->info.stride);
 
   *buffer = buf;
+  if (priv->min_buffers > 0) {
+    g_mutex_lock (&priv->lock);
+    priv->cur_buffers++;
+    g_mutex_unlock (&priv->lock);
+  }
 
   return GST_FLOW_OK;
+}
+
+static void
+gst_cuda_buffer_pool_free_buffer (GstBufferPool * pool, GstBuffer * buffer)
+{
+  GstCudaBufferPool *self = GST_CUDA_BUFFER_POOL_CAST (pool);
+  GstCudaBufferPoolPrivate *priv = self->priv;
+
+  if (priv->min_buffers > 0) {
+    g_mutex_lock (&priv->lock);
+    priv->cur_buffers--;
+    if (gst_buffer_n_memory (buffer) == 0 && priv->pending_discards > 0)
+      priv->pending_discards--;
+    g_mutex_unlock (&priv->lock);
+  }
+
+  GST_BUFFER_POOL_CLASS (parent_class)->free_buffer (pool, buffer);
+}
+
+static void
+gst_cuda_buffer_pool_release_buffer (GstBufferPool * pool, GstBuffer * buffer)
+{
+  GstCudaBufferPool *self = GST_CUDA_BUFFER_POOL_CAST (pool);
+  GstCudaBufferPoolPrivate *priv = self->priv;
+
+  /* For stream-ordered allocations, discard buffers above the negotiated
+   * min_buffers reserve so GstCudaPoolAllocator returns the device memory to
+   * CUDA's memory pool immediately instead of hoarding idle VRAM per pool.
+   * Chaining up through the base discard path preserves max_buffers
+   * backpressure, flushing, and waiter wakeups. */
+  if (gst_buffer_n_memory (buffer) == 1 &&
+      gst_cuda_memory_is_stream_ordered (gst_buffer_peek_memory (buffer, 0))) {
+    if (priv->min_buffers == 0) {
+      GST_BUFFER_FLAG_SET (buffer, GST_BUFFER_FLAG_TAG_MEMORY);
+    } else {
+      gboolean should_discard = FALSE;
+      g_mutex_lock (&priv->lock);
+      if (priv->cur_buffers - priv->pending_discards > (gint) priv->min_buffers) {
+        priv->pending_discards++;
+        should_discard = TRUE;
+      }
+      g_mutex_unlock (&priv->lock);
+      if (should_discard)
+        gst_buffer_remove_all_memory (buffer);
+    }
+  }
+
+  GST_BUFFER_POOL_CLASS (parent_class)->release_buffer (pool, buffer);
 }
 
 static gboolean
@@ -433,18 +491,31 @@ gst_cuda_buffer_pool_dispose (GObject * object)
 }
 
 static void
+gst_cuda_buffer_pool_finalize (GObject * object)
+{
+  GstCudaBufferPool *self = GST_CUDA_BUFFER_POOL_CAST (object);
+
+  g_mutex_clear (&self->priv->lock);
+
+  G_OBJECT_CLASS (parent_class)->finalize (object);
+}
+
+static void
 gst_cuda_buffer_pool_class_init (GstCudaBufferPoolClass * klass)
 {
   GObjectClass *gobject_class = (GObjectClass *) klass;
   GstBufferPoolClass *bufferpool_class = (GstBufferPoolClass *) klass;
 
   gobject_class->dispose = gst_cuda_buffer_pool_dispose;
+  gobject_class->finalize = gst_cuda_buffer_pool_finalize;
 
   bufferpool_class->get_options = gst_cuda_buffer_pool_get_options;
   bufferpool_class->set_config = gst_cuda_buffer_pool_set_config;
   bufferpool_class->start = gst_cuda_buffer_pool_start;
   bufferpool_class->stop = gst_cuda_buffer_pool_stop;
   bufferpool_class->alloc_buffer = gst_cuda_buffer_pool_alloc;
+  bufferpool_class->free_buffer = gst_cuda_buffer_pool_free_buffer;
+  bufferpool_class->release_buffer = gst_cuda_buffer_pool_release_buffer;
 
   GST_DEBUG_CATEGORY_INIT (gst_cuda_buffer_pool_debug, "cudabufferpool", 0,
       "CUDA Buffer Pool");
@@ -455,4 +526,5 @@ gst_cuda_buffer_pool_init (GstCudaBufferPool * pool)
 {
   pool->priv = (GstCudaBufferPoolPrivate *)
       gst_cuda_buffer_pool_get_instance_private (pool);
+  g_mutex_init (&pool->priv->lock);
 }

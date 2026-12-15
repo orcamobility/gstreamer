@@ -261,6 +261,10 @@ GST_CUDA_API
 gboolean        gst_cuda_memory_export (GstCudaMemory * mem,
                                         gpointer os_handle);
 
+GST_CUDA_API
+gboolean        gst_cuda_memory_add_stream_dependency (GstCudaMemory * mem,
+                                                       GstCudaStream * stream);
+
 /**
  * GstCudaAllocator:
  *
