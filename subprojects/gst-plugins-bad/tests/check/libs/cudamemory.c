@@ -197,7 +197,8 @@ GST_START_TEST (test_stream_ordered_pool_no_idle_retention)
   fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffers[2],
           &params), GST_FLOW_EOS);
 
-  /* Release both buffers while pool stays active; idle VRAM must return to CUDA */
+  /* Release both buffers while pool stays active; the burst buffer must return
+   * to CUDA immediately, leaving at most the single reusable reserve buffer. */
   gst_buffer_unref (buffers[0]);
   gst_buffer_unref (buffers[1]);
 
@@ -209,9 +210,22 @@ GST_START_TEST (test_stream_ordered_pool_no_idle_retention)
           CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &used_bytes)));
   gst_cuda_context_pop (NULL);
 
+  fail_unless (used_bytes > 0);
+  fail_unless (used_bytes < 2 * info.size);
+
+  /* Deactivating the pool must release the single reserved buffer back to CUDA */
+  fail_unless (gst_buffer_pool_set_active (pool, FALSE));
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuStreamSynchronize (
+          gst_cuda_stream_get_handle (stream))));
+  fail_unless (gst_cuda_result (CuMemPoolGetAttribute (
+          gst_cuda_memory_pool_get_handle (mem_pool),
+          CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &used_bytes)));
+  gst_cuda_context_pop (NULL);
+
   fail_unless_equals_uint64 (used_bytes, 0);
 
-  fail_unless (gst_buffer_pool_set_active (pool, FALSE));
   gst_object_unref (pool);
   gst_cuda_memory_pool_unref (mem_pool);
   gst_cuda_stream_unref (stream);
@@ -290,6 +304,380 @@ GST_START_TEST (test_stream_dependency)
 
 GST_END_TEST;
 
+typedef struct
+{
+  CUdeviceptr dev_ptr;
+  guint8 *host_dst;
+  gsize check_size;
+  guint8 expected_byte;
+  gboolean called;
+  gboolean bytes_ready;
+} WrappedNotifyData;
+
+static void
+wrapped_notify_cb (gpointer user_data)
+{
+  WrappedNotifyData *data = (WrappedNotifyData *) user_data;
+
+  data->called = TRUE;
+  data->bytes_ready = (data->host_dst[0] == data->expected_byte &&
+      data->host_dst[data->check_size - 1] == data->expected_byte);
+  if (data->dev_ptr) {
+    fail_unless (gst_cuda_result (CuMemFree (data->dev_ptr)));
+    data->dev_ptr = 0;
+  }
+}
+
+static void
+queue_async_read_chain (CUdeviceptr src_ptr, CUdeviceptr tmp_ptr,
+    guint8 * host_dst, gsize size, CUstream stream)
+{
+  guint i;
+
+  memset (host_dst, 0, size);
+  for (i = 0; i < 8; i++) {
+    fail_unless (gst_cuda_result (CuMemcpyDtoDAsync (tmp_ptr, src_ptr, size,
+                stream)));
+  }
+  fail_unless (gst_cuda_result (CuMemcpyDtoHAsync (host_dst, tmp_ptr, size,
+              stream)));
+}
+
+GST_START_TEST (test_stream_dependency_syncs_wrapped_notify)
+{
+  GstCudaStream *stream_a;
+  GstCudaStream *stream_b;
+  GstVideoInfo info;
+  CUdeviceptr dev_ptr = 0;
+  CUdeviceptr tmp_ptr = 0;
+  gsize pitch = 0;
+  gsize size;
+  guint8 *host_dst = NULL;
+  WrappedNotifyData notify_data = { 0, };
+  GstMemory *mem;
+
+  stream_a = gst_cuda_stream_new (context);
+  stream_b = gst_cuda_stream_new (context);
+  fail_unless (stream_a && stream_b);
+
+  gst_video_info_set_format (&info, GST_VIDEO_FORMAT_RGBA, 1024, 1024);
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuMemAllocPitch (&dev_ptr, &pitch,
+              info.stride[0], info.height, 16)));
+  info.stride[0] = (gint) pitch;
+  info.size = pitch * info.height;
+  size = info.size;
+
+  fail_unless (gst_cuda_result (CuMemsetD2D8 (dev_ptr, pitch, 0xA5,
+              info.width * 4, info.height)));
+  fail_unless (gst_cuda_result (CuMemAlloc (&tmp_ptr, size)));
+  fail_unless (gst_cuda_result (CuMemAllocHost ((void **) &host_dst, size)));
+  gst_cuda_context_pop (NULL);
+
+  notify_data.dev_ptr = dev_ptr;
+  notify_data.host_dst = host_dst;
+  notify_data.check_size = size;
+  notify_data.expected_byte = 0xA5;
+
+  mem = gst_cuda_allocator_alloc_wrapped (NULL, context, stream_a, &info,
+      dev_ptr, &notify_data, wrapped_notify_cb);
+  fail_unless (mem);
+
+  /* Mirror cudaconvertscale: upstream NEED_SYNC is cleared by
+   * gst_cuda_memory_sync() before reading on stream_b. */
+  GST_MINI_OBJECT_FLAG_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC);
+  gst_cuda_memory_sync (GST_CUDA_MEMORY_CAST (mem));
+  fail_if (GST_MEMORY_FLAG_IS_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC));
+
+  fail_unless (gst_cuda_context_push (context));
+  queue_async_read_chain (dev_ptr, tmp_ptr, host_dst, size,
+      gst_cuda_stream_get_handle (stream_b));
+  gst_cuda_context_pop (NULL);
+
+  fail_unless (gst_cuda_memory_add_stream_dependency (GST_CUDA_MEMORY_CAST (mem),
+          stream_b));
+  fail_unless (GST_MEMORY_FLAG_IS_SET (mem,
+          GST_CUDA_MEMORY_TRANSFER_NEED_SYNC));
+
+  /* Freeing mem must synchronize stream_a (ordered after stream_b) before
+   * running wrapped_notify_cb() and freeing dev_ptr. */
+  gst_memory_unref (mem);
+  fail_unless (notify_data.called);
+  fail_unless (notify_data.bytes_ready);
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuStreamSynchronize (
+              gst_cuda_stream_get_handle (stream_b))));
+  fail_unless (gst_cuda_result (CuMemFree (tmp_ptr)));
+  fail_unless (gst_cuda_result (CuMemFreeHost (host_dst)));
+  gst_cuda_context_pop (NULL);
+
+  gst_cuda_stream_unref (stream_b);
+  gst_cuda_stream_unref (stream_a);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_stream_dependency_same_and_default_stream)
+{
+  GstCudaStream *stream_a;
+  GstCudaStream *stream_b;
+  GstVideoInfo info;
+  CUdeviceptr dev_ptr = 0;
+  CUdeviceptr tmp_ptr = 0;
+  gsize pitch = 0;
+  gsize size;
+  guint8 *host_dst = NULL;
+  WrappedNotifyData notify_data = { 0, };
+  GstMemory *mem;
+
+  stream_a = gst_cuda_stream_new (context);
+  stream_b = gst_cuda_stream_new (context);
+  fail_unless (stream_a && stream_b);
+
+  gst_video_info_set_format (&info, GST_VIDEO_FORMAT_RGBA, 1024, 1024);
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuMemAllocPitch (&dev_ptr, &pitch,
+              info.stride[0], info.height, 16)));
+  info.stride[0] = (gint) pitch;
+  info.size = pitch * info.height;
+  size = info.size;
+
+  fail_unless (gst_cuda_result (CuMemsetD2D8 (dev_ptr, pitch, 0x3C,
+              info.width * 4, info.height)));
+  fail_unless (gst_cuda_result (CuMemAlloc (&tmp_ptr, size)));
+  fail_unless (gst_cuda_result (CuMemAllocHost ((void **) &host_dst, size)));
+  gst_cuda_context_pop (NULL);
+
+  /* Case 1: same owning stream must still mark NEED_SYNC so sync/free wait */
+  notify_data.dev_ptr = dev_ptr;
+  notify_data.host_dst = host_dst;
+  notify_data.check_size = size;
+  notify_data.expected_byte = 0x3C;
+
+  mem = gst_cuda_allocator_alloc_wrapped (NULL, context, stream_a, &info,
+      dev_ptr, &notify_data, wrapped_notify_cb);
+  fail_unless (mem);
+  fail_if (GST_MEMORY_FLAG_IS_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC));
+
+  fail_unless (gst_cuda_context_push (context));
+  queue_async_read_chain (dev_ptr, tmp_ptr, host_dst, size,
+      gst_cuda_stream_get_handle (stream_a));
+  gst_cuda_context_pop (NULL);
+
+  fail_unless (gst_cuda_memory_add_stream_dependency (GST_CUDA_MEMORY_CAST (mem),
+          stream_a));
+  fail_unless (GST_MEMORY_FLAG_IS_SET (mem,
+          GST_CUDA_MEMORY_TRANSFER_NEED_SYNC));
+
+  gst_cuda_memory_sync (GST_CUDA_MEMORY_CAST (mem));
+  fail_if (GST_MEMORY_FLAG_IS_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC));
+  fail_unless_equals_int (host_dst[0], 0x3C);
+  fail_unless_equals_int (host_dst[size - 1], 0x3C);
+
+  /* Queue again on stream_a and verify free syncs before notify */
+  fail_unless (gst_cuda_context_push (context));
+  queue_async_read_chain (dev_ptr, tmp_ptr, host_dst, size,
+      gst_cuda_stream_get_handle (stream_a));
+  gst_cuda_context_pop (NULL);
+
+  fail_unless (gst_cuda_memory_add_stream_dependency (GST_CUDA_MEMORY_CAST (mem),
+          stream_a));
+  gst_memory_unref (mem);
+  fail_unless (notify_data.called);
+  fail_unless (notify_data.bytes_ready);
+
+  /* Case 2: default-stream memory (priv->stream == NULL) must synchronize
+   * the external stream directly in add_stream_dependency(). */
+  memset (&notify_data, 0, sizeof (notify_data));
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuMemAllocPitch (&dev_ptr, &pitch,
+              info.width * 4, info.height, 16)));
+  info.stride[0] = (gint) pitch;
+  info.size = pitch * info.height;
+  fail_unless_equals_uint64 (info.size, size);
+  fail_unless (gst_cuda_result (CuMemsetD2D8 (dev_ptr, pitch, 0x7E,
+              info.width * 4, info.height)));
+  gst_cuda_context_pop (NULL);
+
+  notify_data.dev_ptr = dev_ptr;
+  notify_data.host_dst = host_dst;
+  notify_data.check_size = size;
+  notify_data.expected_byte = 0x7E;
+
+  mem = gst_cuda_allocator_alloc_wrapped (NULL, context, NULL, &info,
+      dev_ptr, &notify_data, wrapped_notify_cb);
+  fail_unless (mem);
+
+  fail_unless (gst_cuda_context_push (context));
+  queue_async_read_chain (dev_ptr, tmp_ptr, host_dst, size,
+      gst_cuda_stream_get_handle (stream_b));
+  gst_cuda_context_pop (NULL);
+
+  fail_unless (gst_cuda_memory_add_stream_dependency (GST_CUDA_MEMORY_CAST (mem),
+          stream_b));
+  /* stream_b must already be completed immediately after add_stream_dependency */
+  fail_unless_equals_int (host_dst[0], 0x7E);
+  fail_unless_equals_int (host_dst[size - 1], 0x7E);
+
+  gst_memory_unref (mem);
+  fail_unless (notify_data.called);
+  fail_unless (notify_data.bytes_ready);
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuStreamSynchronize (
+              gst_cuda_stream_get_handle (stream_b))));
+  fail_unless (gst_cuda_result (CuMemFree (tmp_ptr)));
+  fail_unless (gst_cuda_result (CuMemFreeHost (host_dst)));
+  gst_cuda_context_pop (NULL);
+
+  gst_cuda_stream_unref (stream_b);
+  gst_cuda_stream_unref (stream_a);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_stream_dependency_stream_ordered_with_texture)
+{
+  gboolean supported = FALSE;
+  GstCudaStream *stream_a;
+  GstCudaStream *stream_b;
+  GstVideoInfo info;
+  GstMemory *mem;
+  GstCudaMemory *cmem;
+  GstMapInfo map;
+  CUtexObject tex = 0;
+  CUdeviceptr tmp_ptr = 0;
+  guint8 *host_dst = NULL;
+  gsize size;
+
+  g_object_get (context, "stream-ordered-alloc", &supported, NULL);
+  if (!supported)
+    return;
+
+  stream_a = gst_cuda_stream_new (context);
+  stream_b = gst_cuda_stream_new (context);
+  fail_unless (stream_a && stream_b);
+
+  gst_video_info_set_format (&info, GST_VIDEO_FORMAT_RGBA, 1024, 1024);
+  mem = gst_cuda_allocator_alloc_stream_ordered (NULL, context, stream_a,
+      &info);
+  fail_unless (mem);
+  cmem = GST_CUDA_MEMORY_CAST (mem);
+  size = cmem->info.size;
+
+  fail_unless (gst_memory_map (mem, &map, GST_MAP_WRITE | GST_MAP_CUDA));
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuMemsetD2D8 ((CUdeviceptr) map.data,
+              cmem->info.stride[0], 0x5A, info.width * 4, info.height)));
+  fail_unless (gst_cuda_result (CuMemAlloc (&tmp_ptr, size)));
+  fail_unless (gst_cuda_result (CuMemAllocHost ((void **) &host_dst, size)));
+  gst_cuda_context_pop (NULL);
+
+  /* Clear NEED_SYNC before cross-stream read, as cudaconvertscale does. */
+  gst_cuda_memory_sync (cmem);
+  fail_if (GST_MEMORY_FLAG_IS_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC));
+
+  /* Create a cached CUtexObject so free requires synchronous teardown. */
+  fail_unless (gst_cuda_memory_get_texture (cmem, 0, CU_TR_FILTER_MODE_LINEAR,
+          &tex));
+  fail_unless (tex != 0);
+
+  fail_unless (gst_cuda_context_push (context));
+  queue_async_read_chain ((CUdeviceptr) map.data, tmp_ptr, host_dst, size,
+      gst_cuda_stream_get_handle (stream_b));
+  gst_cuda_context_pop (NULL);
+  gst_memory_unmap (mem, &map);
+
+  fail_unless (gst_cuda_memory_add_stream_dependency (cmem, stream_b));
+  fail_unless (GST_MEMORY_FLAG_IS_SET (mem,
+          GST_CUDA_MEMORY_TRANSFER_NEED_SYNC));
+
+  /* Unreffing must sync stream_a (ordered after stream_b) before
+   * CuTexObjectDestroy(). */
+  gst_memory_unref (mem);
+  fail_unless_equals_int (host_dst[0], 0x5A);
+  fail_unless_equals_int (host_dst[size - 1], 0x5A);
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuStreamSynchronize (
+              gst_cuda_stream_get_handle (stream_b))));
+  fail_unless (gst_cuda_result (CuMemFree (tmp_ptr)));
+  fail_unless (gst_cuda_result (CuMemFreeHost (host_dst)));
+  gst_cuda_context_pop (NULL);
+
+  gst_cuda_stream_unref (stream_b);
+  gst_cuda_stream_unref (stream_a);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_wrapped_memory_need_sync_without_map)
+{
+  GstCudaStream *stream_a;
+  GstVideoInfo info;
+  CUdeviceptr dev_ptr = 0;
+  CUdeviceptr tmp_ptr = 0;
+  gsize pitch = 0;
+  gsize size;
+  guint8 *host_dst = NULL;
+  WrappedNotifyData notify_data = { 0, };
+  GstMemory *mem;
+
+  stream_a = gst_cuda_stream_new (context);
+  fail_unless (stream_a);
+
+  gst_video_info_set_format (&info, GST_VIDEO_FORMAT_RGBA, 1024, 1024);
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuMemAllocPitch (&dev_ptr, &pitch,
+              info.stride[0], info.height, 16)));
+  info.stride[0] = (gint) pitch;
+  info.size = pitch * info.height;
+  size = info.size;
+
+  fail_unless (gst_cuda_result (CuMemsetD2D8 (dev_ptr, pitch, 0xC3,
+              info.width * 4, info.height)));
+  fail_unless (gst_cuda_result (CuMemAlloc (&tmp_ptr, size)));
+  fail_unless (gst_cuda_result (CuMemAllocHost ((void **) &host_dst, size)));
+  gst_cuda_context_pop (NULL);
+
+  notify_data.dev_ptr = dev_ptr;
+  notify_data.host_dst = host_dst;
+  notify_data.check_size = size;
+  notify_data.expected_byte = 0xC3;
+
+  mem = gst_cuda_allocator_alloc_wrapped (NULL, context, stream_a, &info,
+      dev_ptr, &notify_data, wrapped_notify_cb);
+  fail_unless (mem);
+
+  /* Queue async work on stream_a and mark NEED_SYNC without gst_memory_map(),
+   * matching gst_nv_decoder_output_picture() zero-copy export. */
+  fail_unless (gst_cuda_context_push (context));
+  queue_async_read_chain (dev_ptr, tmp_ptr, host_dst, size,
+      gst_cuda_stream_get_handle (stream_a));
+  gst_cuda_context_pop (NULL);
+
+  GST_MINI_OBJECT_FLAG_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC);
+
+  gst_memory_unref (mem);
+  fail_unless (notify_data.called);
+  fail_unless (notify_data.bytes_ready);
+
+  fail_unless (gst_cuda_context_push (context));
+  fail_unless (gst_cuda_result (CuStreamSynchronize (
+              gst_cuda_stream_get_handle (stream_a))));
+  fail_unless (gst_cuda_result (CuMemFree (tmp_ptr)));
+  fail_unless (gst_cuda_result (CuMemFreeHost (host_dst)));
+  gst_cuda_context_pop (NULL);
+
+  gst_cuda_stream_unref (stream_a);
+}
+
+GST_END_TEST;
+
 static gboolean
 check_cuda_device (void)
 {
@@ -327,6 +715,10 @@ cudamemory_suite (void)
   tcase_add_test (tc_chain, test_stream_ordered_pool_no_idle_retention);
   tcase_add_test (tc_chain, test_context_shared_memory_pool);
   tcase_add_test (tc_chain, test_stream_dependency);
+  tcase_add_test (tc_chain, test_stream_dependency_syncs_wrapped_notify);
+  tcase_add_test (tc_chain, test_stream_dependency_same_and_default_stream);
+  tcase_add_test (tc_chain, test_stream_dependency_stream_ordered_with_texture);
+  tcase_add_test (tc_chain, test_wrapped_memory_need_sync_without_map);
 
   return s;
 }
