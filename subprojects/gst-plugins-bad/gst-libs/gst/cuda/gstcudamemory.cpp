@@ -1259,8 +1259,12 @@ gst_cuda_allocator_alloc_stream_ordered (GstCudaAllocator * allocator,
 
   alloc_height = gst_cuda_allocator_calculate_alloc_height (info);
 
-  return gst_cuda_allocator_alloc_internal (allocator, context, stream,
-      info, info->stride[0], alloc_height, TRUE, nullptr);
+  GstCudaMemoryPool *pool = gst_cuda_context_get_memory_pool (context);
+  GstMemory *mem = gst_cuda_allocator_alloc_internal (allocator, context,
+      stream, info, info->stride[0], alloc_height, TRUE, pool);
+  gst_clear_cuda_memory_pool (&pool);
+
+  return mem;
 }
 
 /**
@@ -1633,10 +1637,15 @@ gst_cuda_pool_allocator_start (GstCudaPoolAllocator * self)
   priv->started = TRUE;
 
   if (priv->stream_ordered_alloc && !priv->mem_pool) {
-    std::lock_guard < std::recursive_mutex > lk (_callback_lock);
-    if (_need_pool_callback) {
-      priv->mem_pool = _need_pool_callback (GST_CUDA_ALLOCATOR (self),
-          self->context, _alloc_callback_user_data);
+    {
+      std::lock_guard < std::recursive_mutex > lk (_callback_lock);
+      if (_need_pool_callback) {
+        priv->mem_pool = _need_pool_callback (GST_CUDA_ALLOCATOR (self),
+            self->context, _alloc_callback_user_data);
+      }
+    }
+    if (!priv->mem_pool) {
+      priv->mem_pool = gst_cuda_context_get_memory_pool (self->context);
     }
   }
 
