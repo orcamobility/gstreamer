@@ -37,6 +37,7 @@ struct _GstCudaBufferPoolPrivate
   guint min_buffers;
   GMutex lock;
   gint cur_buffers;
+  gint outstanding;
   gint pending_discards;
 };
 
@@ -198,9 +199,7 @@ gst_cuda_buffer_pool_set_config (GstBufferPool * pool, GstStructure * config)
       GST_VIDEO_INFO_SIZE (&cmem->info), min_buffers, max_buffers);
 
   priv->info = info;
-  /* Keep one reusable buffer per active pool to avoid per-frame alloc/free
-   * driver churn without requesting preallocation when min_buffers is 0. */
-  priv->min_buffers = MAX (min_buffers, 1u);
+  priv->min_buffers = min_buffers;
 
   gst_memory_unref (mem);
 
@@ -237,13 +236,30 @@ gst_cuda_buffer_pool_alloc (GstBufferPool * pool, GstBuffer ** buffer,
       cmem->info.offset, cmem->info.stride);
 
   *buffer = buf;
-  if (priv->min_buffers > 0) {
+  g_mutex_lock (&priv->lock);
+  priv->cur_buffers++;
+  g_mutex_unlock (&priv->lock);
+
+  return GST_FLOW_OK;
+}
+
+static GstFlowReturn
+gst_cuda_buffer_pool_acquire_buffer (GstBufferPool * pool, GstBuffer ** buffer,
+    GstBufferPoolAcquireParams * params)
+{
+  GstCudaBufferPool *self = GST_CUDA_BUFFER_POOL_CAST (pool);
+  GstCudaBufferPoolPrivate *priv = self->priv;
+  GstFlowReturn ret;
+
+  ret = GST_BUFFER_POOL_CLASS (parent_class)->acquire_buffer (pool, buffer,
+      params);
+  if (ret == GST_FLOW_OK) {
     g_mutex_lock (&priv->lock);
-    priv->cur_buffers++;
+    priv->outstanding++;
     g_mutex_unlock (&priv->lock);
   }
 
-  return GST_FLOW_OK;
+  return ret;
 }
 
 static void
@@ -252,13 +268,12 @@ gst_cuda_buffer_pool_free_buffer (GstBufferPool * pool, GstBuffer * buffer)
   GstCudaBufferPool *self = GST_CUDA_BUFFER_POOL_CAST (pool);
   GstCudaBufferPoolPrivate *priv = self->priv;
 
-  if (priv->min_buffers > 0) {
-    g_mutex_lock (&priv->lock);
+  g_mutex_lock (&priv->lock);
+  if (priv->cur_buffers > 0)
     priv->cur_buffers--;
-    if (gst_buffer_n_memory (buffer) == 0 && priv->pending_discards > 0)
-      priv->pending_discards--;
-    g_mutex_unlock (&priv->lock);
-  }
+  if (gst_buffer_n_memory (buffer) == 0 && priv->pending_discards > 0)
+    priv->pending_discards--;
+  g_mutex_unlock (&priv->lock);
 
   GST_BUFFER_POOL_CLASS (parent_class)->free_buffer (pool, buffer);
 }
@@ -268,29 +283,32 @@ gst_cuda_buffer_pool_release_buffer (GstBufferPool * pool, GstBuffer * buffer)
 {
   GstCudaBufferPool *self = GST_CUDA_BUFFER_POOL_CAST (pool);
   GstCudaBufferPoolPrivate *priv = self->priv;
+  gboolean should_discard = FALSE;
+  const gboolean is_stream_ordered =
+      gst_buffer_n_memory (buffer) == 1 &&
+      gst_cuda_memory_is_stream_ordered (gst_buffer_peek_memory (buffer, 0));
 
-  /* For stream-ordered allocations, discard buffers above the reserve
-   * (max(min_buffers, 1)) so GstCudaPoolAllocator returns burst device memory
-   * to CUDA's memory pool immediately instead of hoarding idle VRAM per pool,
-   * while still keeping one reusable buffer per active pool to avoid per-frame
-   * alloc/free driver churn. Chaining up through the base discard path
-   * preserves max_buffers backpressure, flushing, and waiter wakeups. */
-  if (gst_buffer_n_memory (buffer) == 1 &&
-      gst_cuda_memory_is_stream_ordered (gst_buffer_peek_memory (buffer, 0))) {
-    if (priv->min_buffers == 0) {
-      GST_BUFFER_FLAG_SET (buffer, GST_BUFFER_FLAG_TAG_MEMORY);
-    } else {
-      gboolean should_discard = FALSE;
-      g_mutex_lock (&priv->lock);
-      if (priv->cur_buffers - priv->pending_discards > (gint) priv->min_buffers) {
-        priv->pending_discards++;
-        should_discard = TRUE;
-      }
-      g_mutex_unlock (&priv->lock);
-      if (should_discard)
-        gst_buffer_remove_all_memory (buffer);
+  /* For stream-ordered allocations, retain at least one idle buffer (or
+   * configured min_buffers total) so steady-state multi-buffer pipelines
+   * recycle without per-frame CuMemFreeAsync/CuMemAllocFromPoolAsync churn,
+   * while immediately discarding surplus burst buffers back to CUDA's memory
+   * pool. Chaining up through the base discard path preserves max_buffers
+   * backpressure, flushing, and waiter wakeups. */
+  g_mutex_lock (&priv->lock);
+  if (priv->outstanding > 0)
+    priv->outstanding--;
+  if (is_stream_ordered) {
+    const gint live_buffers = priv->cur_buffers - priv->pending_discards;
+    const gint idle_after_keep = live_buffers - priv->outstanding;
+    if (idle_after_keep > 1 && live_buffers > (gint) priv->min_buffers) {
+      priv->pending_discards++;
+      should_discard = TRUE;
     }
   }
+  g_mutex_unlock (&priv->lock);
+
+  if (should_discard)
+    gst_buffer_remove_all_memory (buffer);
 
   GST_BUFFER_POOL_CLASS (parent_class)->release_buffer (pool, buffer);
 }
@@ -517,6 +535,7 @@ gst_cuda_buffer_pool_class_init (GstCudaBufferPoolClass * klass)
   bufferpool_class->start = gst_cuda_buffer_pool_start;
   bufferpool_class->stop = gst_cuda_buffer_pool_stop;
   bufferpool_class->alloc_buffer = gst_cuda_buffer_pool_alloc;
+  bufferpool_class->acquire_buffer = gst_cuda_buffer_pool_acquire_buffer;
   bufferpool_class->free_buffer = gst_cuda_buffer_pool_free_buffer;
   bufferpool_class->release_buffer = gst_cuda_buffer_pool_release_buffer;
 

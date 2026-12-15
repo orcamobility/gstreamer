@@ -197,10 +197,22 @@ GST_START_TEST (test_stream_ordered_pool_no_idle_retention)
   fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffers[2],
           &params), GST_FLOW_EOS);
 
+  /* Steady-state multi-buffer recycling: releasing one buffer while another is
+   * still outstanding must retain it as the single idle reserve so the next
+   * acquire reuses it instead of churning CuMemFreeAsync/CuMemAllocFromPoolAsync. */
+  {
+    GstMemory *first_mem = gst_buffer_peek_memory (buffers[0], 0);
+    gst_buffer_unref (buffers[0]);
+    buffers[0] = NULL;
+    fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffers[2],
+            NULL), GST_FLOW_OK);
+    fail_unless (gst_buffer_peek_memory (buffers[2], 0) == first_mem);
+  }
+
   /* Release both buffers while pool stays active; the burst buffer must return
-   * to CUDA immediately, leaving at most the single reusable reserve buffer. */
-  gst_buffer_unref (buffers[0]);
+   * to CUDA immediately, leaving at most the single reusable idle buffer. */
   gst_buffer_unref (buffers[1]);
+  gst_buffer_unref (buffers[2]);
 
   fail_unless (gst_cuda_context_push (context));
   fail_unless (gst_cuda_result (CuStreamSynchronize (
