@@ -1,0 +1,216 @@
+From 21765e181821008bdae03638d4e84771357bca65 Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Thu, 17 Dec 2026 02:32:03 +0530
+Subject: [PATCH] h264corrector: Drop SEI NALs containing unescaped start-code
+ sequences
+
+Some IP cameras (e.g. ACTi Z91) emit proprietary SEI NALs (such as
+payloadType=25 ISP/telemetry metadata) without H.264 emulation-prevention
+0x03 bytes, leaving raw 00 00 00 and 00 00 01 sequences inside the SEI
+payload (illegal per ISO/IEC 14496-10 7.4.1).
+
+In byte-stream mode, h264parse splits such SEI buffers at embedded
+00 00 01 sequences and can pass trailing metadata bytes to the decoder as
+coded slices. Drop SEI NALs that contain unescaped 00 00 {00,01,02}
+sequences in both byte-stream (alignment=nal) and AVC/AVC3 modes.
+---
+ video/h264/src/corrector/imp.rs | 89 ++++++++++++++++++++++++++++++++-
+ video/h264/tests/corrector.rs   | 57 +++++++++++++++++++++
+ 2 files changed, 144 insertions(+), 2 deletions(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index 98a2f9710..9801d4072 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -53,6 +53,7 @@ enum TrailerKind {
+     Anjv,
+     TruncatedSei,
+     TruncatedSlice,
++    UnescapedSei,
+ }
+ 
+ impl TrailerKind {
+@@ -62,6 +63,7 @@ impl TrailerKind {
+             Self::Anjv => "ANJV",
+             Self::TruncatedSei => "truncated SEI",
+             Self::TruncatedSlice => "truncated slice",
++            Self::UnescapedSei => "unescaped SEI",
+         }
+     }
+ }
+@@ -394,6 +396,69 @@ fn is_ebsp_sized_truncated_sei_nal(nal: &[u8]) -> bool {
+         && (declared_size == ebsp_payload_len || declared_size == ebsp_payload_len + 1)
+ }
+ 
++// Matches an H.264 SEI NAL containing raw unescaped 00 00 00, 00 00 01, or
++// 00 00 02 sequences (illegal per ISO/IEC 14496-10 §7.4.1). Some cameras (e.g.
++// ACTi Z91) emit proprietary SEI metadata without emulation-prevention 0x03
++// bytes; in byte-stream mode h264parse splits at embedded 00 00 01 sequences
++// and can feed trailing metadata bytes to the decoder as coded slices.
++fn is_unescaped_sei_nal(nal: &[u8]) -> bool {
++    let Some((&header, ebsp)) = nal.split_first() else {
++        return false;
++    };
++    if !check_forbidden_zero_bit(header) || (header & 0x1f) != NAL_TYPE_SEI {
++        return false;
++    }
++
++    let mut end = ebsp.len();
++    while end > 0 && ebsp[end - 1] == 0 {
++        end -= 1;
++    }
++
++    ebsp[..end]
++        .windows(3)
++        .any(|w| w[0] == 0 && w[1] == 0 && w[2] <= 2)
++}
++
++fn byte_stream_sei_has_unescaped_bytes(nal_to_first_sc: &[u8], full_nal: &[u8]) -> bool {
++    if is_unescaped_sei_nal(nal_to_first_sc) {
++        return true;
++    }
++
++    if nal_to_first_sc.len() >= full_nal.len() {
++        return false;
++    }
++    let Some((&header, ebsp)) = full_nal.split_first() else {
++        return false;
++    };
++    if !check_forbidden_zero_bit(header) || (header & 0x1f) != NAL_TYPE_SEI {
++        return false;
++    }
++
++    let mut pos = 0;
++    while let Some(&b) = ebsp.get(pos) {
++        pos += 1;
++        if b != 0xff {
++            break;
++        }
++    }
++    let mut declared_size = 0usize;
++    let mut saw_size_end = false;
++    while let Some(&b) = ebsp.get(pos) {
++        pos += 1;
++        declared_size = declared_size.saturating_add(usize::from(b));
++        if b != 0xff {
++            saw_size_end = true;
++            break;
++        }
++    }
++    if !saw_size_end {
++        return false;
++    }
++
++    let declared_end = 1usize.saturating_add(pos).saturating_add(declared_size);
++    nal_to_first_sc.len() < declared_end && declared_end <= full_nal.len()
++}
++
+ struct RbspBitReader<'a> {
+     data: &'a [u8],
+     byte_pos: usize,
+@@ -542,7 +607,21 @@ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+                 start
+             };
+             let nal_end = next_nal_end(data, header_offset + 1, anjv_range.as_ref());
+-            if is_ebsp_sized_truncated_sei_nal(&data[header_offset..nal_end]) {
++            let is_standalone_sei =
++                previous_nal_header.is_none() && (start == 0 || (start == 1 && data[0] == 0));
++            if is_standalone_sei
++                && byte_stream_sei_has_unescaped_bytes(
++                    &data[header_offset..nal_end],
++                    &data[header_offset..],
++                )
++            {
++                ranges.push(Trailer {
++                    kind: TrailerKind::UnescapedSei,
++                    range: 0..data.len(),
++                    avc_length: None,
++                });
++                break;
++            } else if is_ebsp_sized_truncated_sei_nal(&data[header_offset..nal_end]) {
+                 ranges.push(Trailer {
+                     kind: TrailerKind::TruncatedSei,
+                     range: nal_start..nal_end,
+@@ -620,7 +699,13 @@ fn find_avc_trailers(data: &[u8], length_size: usize) -> Option<Vec<Trailer>> {
+         let nal = data.get(prefix.end..nal_end)?;
+         let (_, payload) = nal.split_first()?;
+ 
+-        if is_ebsp_sized_truncated_sei_nal(nal) {
++        if is_unescaped_sei_nal(nal) {
++            trailers.push(Trailer {
++                kind: TrailerKind::UnescapedSei,
++                range: prefix.start..nal_end,
++                avc_length: None,
++            });
++        } else if is_ebsp_sized_truncated_sei_nal(nal) {
+             trailers.push(Trailer {
+                 kind: TrailerKind::TruncatedSei,
+                 range: prefix.start..nal_end,
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index 6acf24e8f..f4b32fca5 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -500,3 +500,60 @@ fn strips_truncated_slice_from_avc_au() {
+         }
+     }
+ }
++
++#[test]
++fn drops_unescaped_acti_sei_in_byte_stream() {
++    let mut h = byte_stream_harness();
++
++    // Proprietary SEI (payloadType=25) emitted by ACTi Z91 cameras without
++    // emulation-prevention 0x03 bytes, containing raw 00 00 00 and 00 00 01.
++    let mut unescaped_sei = vec![0x06, 0x19, 0x20];
++    unescaped_sei.extend_from_slice(&[0x11, 0x00, 0x00, 0x00, 0x22]);
++    unescaped_sei.extend_from_slice(&[0x00, 0x00, 0x01, 0x41, 0x99]);
++    unescaped_sei.resize(3 + 0x20, 0x00);
++    unescaped_sei.push(0x80);
++
++    for start_code in [&[0, 0, 1][..], &[0, 0, 0, 1][..]] {
++        let mut buf = gst::Buffer::from_slice([start_code, &unescaped_sei].concat());
++        buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++        assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
++        assert!(h.try_pull().is_none());
++    }
++
++    // SEI with only an embedded 00 00 01 inside its declared payloadSize.
++    let mut embedded_sc_only = vec![
++        0x06, 0x19, 0x08, 0x11, 0x00, 0x00, 0x01, 0x41, 0x22, 0x33, 0x44, 0x80,
++    ];
++    let mut buf = gst::Buffer::from_slice([&[0, 0, 0, 1][..], &embedded_sc_only].concat());
++    buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++    assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
++    assert!(h.try_pull().is_none());
++    embedded_sc_only.clear();
++
++    // Valid escaped SEI (3 RBSP bytes = 4 EBSP bytes: 00 00 03 00) with trailing
++    // zero_byte padding must be preserved.
++    let valid_sei: &[u8] = &[
++        0, 0, 0, 1, 0x06, 0x05, 0x03, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00,
++    ];
++    check_buffer(&mut h, valid_sei.to_vec(), valid_sei);
++
++    // Valid SEI followed by a slice in the same buffer must be preserved.
++    let sei_plus_slice = [valid_sei, SLICE].concat();
++    check_buffer(&mut h, sei_plus_slice.clone(), &sei_plus_slice);
++}
++
++#[test]
++fn strips_unescaped_sei_from_avc_au() {
++    let sps: &[u8] = &[0x67, 0x42, 0x00, 0x1e, 0x80];
++    let idr: &[u8] = &[0x65, 0x88, 0x80];
++    let unescaped_sei: &[u8] = &[0x06, 0x19, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x80];
++
++    for length_size in [1, 2, 4] {
++        let input = avc_au(length_size, &[sps, unescaped_sei, idr]);
++        let expected = avc_au(length_size, &[sps, idr]);
++        for stream_format in ["avc", "avc3"] {
++            let mut h = avc_harness(stream_format, length_size);
++            check_buffer(&mut h, input.clone(), &expected);
++        }
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+

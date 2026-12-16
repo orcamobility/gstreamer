@@ -1,0 +1,129 @@
+From 43d40ffa9ca5459693dd2f56cff7a12ee0374057 Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Wed, 16 Dec 2026 21:14:20 +0530
+Subject: [PATCH] h264corrector: Drop standalone ACTi B2 trailer NALs
+
+When an ACTi camera sits behind an RTSP proxy/VMS, its 44-byte
+00 00 01 b2 trailer can be packetized as its own standalone 41-byte RTP
+NAL unit (b2 05 ...), which rtph264depay emits as a standalone
+NAL-aligned buffer starting with 00 00 01 b2 or 00 00 00 01 b2.
+
+Drop standalone ACTi B2 trailer NAL buffers in byte-stream mode via
+BASE_TRANSFORM_FLOW_DROPPED, and strip standalone 41-byte B2 NALs from
+AVC/AVC3 access units.
+---
+ video/h264/src/corrector/imp.rs | 29 ++++++++++++++++++++++-------
+ video/h264/tests/corrector.rs   | 28 +++++++++++++++++++++++++++-
+ 2 files changed, 49 insertions(+), 8 deletions(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index c9ec350b3..d3c6d4a84 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -253,15 +253,20 @@ fn find_trailers(stream_format: StreamFormat, data: &[u8]) -> Option<Vec<Trailer
+     }
+ }
+ 
++fn matches_acti_b2_nal(nal: &[u8]) -> bool {
++    nal.len() == B2_TRAILER_SIZE - START_CODE.len()
++        && nal[0] == 0xb2
++        // Accept H.264 (0x05) and other video types for mislabeled trailers.
++        && matches!(nal[1], 0x01 | 0x04 | 0x05)
++        // Only handle the 44-byte trailer without an extension.
++        && nal[3] == 0
++}
++
+ fn matches_acti_b2(data: &[u8]) -> bool {
+     debug_assert_eq!(data.len(), B2_TRAILER_SIZE);
+ 
+     // Check the B2 header marker.
+-    data.starts_with(&[0, 0, 1, 0xb2])
+-        // Accept H.264 (0x05) and other video types for mislabeled trailers.
+-        && matches!(data[4], 0x01 | 0x04 | 0x05)
+-        // Only handle the 44-byte trailer without an extension.
+-        && data[6] == 0
++    data.starts_with(&[0, 0, 1]) && matches_acti_b2_nal(&data[START_CODE.len()..])
+ }
+ 
+ // 16-byte proprietary trailer appended to VCL NAL units by ANJV / AC400L IP cameras:
+@@ -408,15 +413,19 @@ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+         };
+ 
+         let end = start + B2_TRAILER_SIZE;
++        let is_appended_b2 = previous_nal_header.is_some_and(|previous| start > previous);
++        let is_standalone_b2 =
++            previous_nal_header.is_none() && (start == 0 || (start == 1 && data[0] == 0));
+         if header == 0xb2
+-            && previous_nal_header.is_some_and(|previous| start > previous)
++            && (is_appended_b2 || is_standalone_b2)
+             && data.get(start..end).is_some_and(matches_acti_b2)
+             && (end == data.len() || starts_with_nal(&data[end..]))
+         {
+             // Skip start codes inside the trailer as well.
++            let b2_start = if is_standalone_b2 { 0 } else { start };
+             ranges.push(Trailer {
+                 kind: TrailerKind::ActiB2,
+-                range: start..end,
++                range: b2_start..end,
+                 avc_length: None,
+             });
+             previous_nal_header = None;
+@@ -494,6 +503,12 @@ fn find_avc_trailers(data: &[u8], length_size: usize) -> Option<Vec<Trailer>> {
+                 range: prefix.start..nal_end,
+                 avc_length: None,
+             });
++        } else if matches_acti_b2_nal(nal) {
++            trailers.push(Trailer {
++                kind: TrailerKind::ActiB2,
++                range: prefix.start..nal_end,
++                avc_length: None,
++            });
+         } else if payload.len() >= B2_TRAILER_SIZE
+             && matches_acti_b2(&data[nal_end - B2_TRAILER_SIZE..nal_end])
+         {
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index 323fd1986..425457d45 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -112,7 +112,6 @@ fn preserves_other_data() {
+ 
+     for input in [
+         sei.to_vec(),
+-        TRAILER.to_vec(),
+         [SLICE, &extended].concat(),
+         [SLICE, &TRAILER[..TRAILER.len() - 1]].concat(),
+         [SLICE, &TRAILER, &[0xff]].concat(),
+@@ -415,3 +414,30 @@ fn strips_ebsp_sized_truncated_sei_from_avc_au() {
+         }
+     }
+ }
++
++#[test]
++fn drops_standalone_b2_trailer_nal() {
++    let mut h = byte_stream_harness();
++
++    // Standalone 3-byte (00 00 01 b2 ...) and 4-byte (00 00 00 01 b2 ...)
++    // ACTi B2 trailer NALs packetized as their own RTP NAL unit.
++    for input in [TRAILER.to_vec(), [&[0u8][..], &TRAILER].concat()] {
++        let mut buf = gst::Buffer::from_slice(input);
++        buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++        assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
++        assert!(h.try_pull().is_none());
++    }
++
++    // Standalone 41-byte B2 NAL inside an AVC/AVC3 AU is removed.
++    let sps: &[u8] = &[0x67, 0x42, 0x00, 0x1e, 0x80];
++    let idr: &[u8] = &[0x65, 0x88, 0x80];
++    let b2_nal = &TRAILER[3..];
++    for length_size in [1, 2, 4] {
++        let input = avc_au(length_size, &[sps, idr, b2_nal]);
++        let expected = avc_au(length_size, &[sps, idr]);
++        for stream_format in ["avc", "avc3"] {
++            let mut h = avc_harness(stream_format, length_size);
++            check_buffer(&mut h, input.clone(), &expected);
++        }
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+

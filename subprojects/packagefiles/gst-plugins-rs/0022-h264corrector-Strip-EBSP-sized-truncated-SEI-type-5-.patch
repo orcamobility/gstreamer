@@ -1,0 +1,309 @@
+From 9e5254523eed44df292707ad528f41e9bc4f3b2a Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Wed, 16 Dec 2026 20:37:20 +0530
+Subject: [PATCH] h264corrector: Strip EBSP-sized truncated SEI type 5 NALs
+
+Some IP camera firmwares (e.g. CoramAI CD-U-51) emit H.264 SEI type 5
+(User Data Unregistered) NALs whose payloadSize is computed on the
+emulation-prevention-escaped EBSP bytes rather than the unescaped RBSP
+bytes, causing strict parsers (FFmpeg, browsers) to report truncated SEI
+payloads.
+
+Conservatively detect and strip only SEI type 5 NALs that contain
+emulation prevention bytes (00 00 03) and whose declared payloadSize
+matches the escaped EBSP length instead of the unescaped RBSP length.
+Drop the buffer in byte-stream NAL-aligned mode when it contains only
+the stripped SEI NAL, and remove the NAL from AVC/AVC3 access units.
+---
+ video/h264/src/corrector/imp.rs | 130 +++++++++++++++++++++++++++++++-
+ video/h264/tests/corrector.rs   |  87 +++++++++++++++++++++
+ 2 files changed, 216 insertions(+), 1 deletion(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index bc0aab204..c9ec350b3 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -25,6 +25,8 @@ const B2_TRAILER_SIZE: usize = 44;
+ const ANJV_TRAILER_SIZE: usize = 16;
+ const ANJV_MAGIC: [u8; 4] = [0x4d, 0x3c, 0x2b, 0x1a];
+ const ANJV_MAX_GOP_OFFSET: u32 = 4096;
++const NAL_TYPE_SEI: u8 = 6;
++const SEI_TYPE_USER_DATA_UNREGISTERED: usize = 5;
+ 
+ #[derive(Default)]
+ pub struct H264Corrector {
+@@ -44,6 +46,7 @@ enum StreamFormat {
+ enum TrailerKind {
+     ActiB2,
+     Anjv,
++    TruncatedSei,
+ }
+ 
+ impl TrailerKind {
+@@ -51,6 +54,7 @@ impl TrailerKind {
+         match self {
+             Self::ActiB2 => "ACTi B2",
+             Self::Anjv => "ANJV",
++            Self::TruncatedSei => "truncated SEI",
+         }
+     }
+ }
+@@ -192,6 +196,9 @@ impl BaseTransformImpl for H264Corrector {
+                     "Found a single {} trailer at the end of the buffer",
+                     trailer.kind.as_str()
+                 );
++                if trailer.range.start == 0 {
++                    return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
++                }
+                 buffer.set_size(trailer.range.start);
+                 return Ok(gst::FlowSuccess::Ok);
+             }
+@@ -229,6 +236,10 @@ impl BaseTransformImpl for H264Corrector {
+             write_offset + remaining
+         };
+ 
++        if size == 0 {
++            return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
++        }
++
+         buffer.set_size(size);
+ 
+         Ok(gst::FlowSuccess::Ok)
+@@ -294,6 +305,83 @@ fn find_anjv_at_end(data: &[u8]) -> Option<Range<usize>> {
+     None
+ }
+ 
++// Matches an H.264 SEI type 5 (User Data Unregistered) NAL whose payloadSize
++// was computed on the escaped EBSP bytes (including emulation-prevention 0x03
++// bytes) rather than the unescaped RBSP bytes, as emitted by some IP camera
++// firmwares. Such NALs fail strict SEI parsing in FFmpeg and browsers.
++fn is_ebsp_sized_truncated_sei_nal(nal: &[u8]) -> bool {
++    let Some((&header, ebsp)) = nal.split_first() else {
++        return false;
++    };
++    if !check_forbidden_zero_bit(header) || (header & 0x1f) != NAL_TYPE_SEI {
++        return false;
++    }
++
++    let mut pos = 0;
++    let mut payload_type = 0usize;
++    while let Some(&b) = ebsp.get(pos) {
++        pos += 1;
++        payload_type = payload_type.saturating_add(usize::from(b));
++        if b != 0xff {
++            break;
++        }
++    }
++    if payload_type != SEI_TYPE_USER_DATA_UNREGISTERED {
++        return false;
++    }
++
++    let mut declared_size = 0usize;
++    let mut saw_size_end = false;
++    while let Some(&b) = ebsp.get(pos) {
++        pos += 1;
++        declared_size = declared_size.saturating_add(usize::from(b));
++        if b != 0xff {
++            saw_size_end = true;
++            break;
++        }
++    }
++    if !saw_size_end || pos >= ebsp.len() {
++        return false;
++    }
++
++    // Trim trailing zero padding bytes permitted at the end of a NAL unit.
++    let mut end = ebsp.len();
++    while end > pos && ebsp[end - 1] == 0 {
++        end -= 1;
++    }
++    if end <= pos {
++        return false;
++    }
++
++    // Exclude the final RBSP trailing bits byte (typically 0x80) to get the
++    // EBSP payload length.
++    let ebsp_payload_with_stop = &ebsp[pos..end];
++    let ebsp_payload_len = ebsp_payload_with_stop.len().saturating_sub(1);
++
++    // Count emulation prevention bytes (00 00 03) inside the payload.
++    let mut epb_count = 0usize;
++    let mut i = 0usize;
++    while i + 2 < ebsp_payload_len {
++        if ebsp_payload_with_stop[i] == 0
++            && ebsp_payload_with_stop[i + 1] == 0
++            && ebsp_payload_with_stop[i + 2] == 3
++        {
++            epb_count += 1;
++            i += 3;
++        } else {
++            i += 1;
++        }
++    }
++
++    if epb_count == 0 {
++        return false;
++    }
++
++    let rbsp_payload_len = ebsp_payload_len - epb_count;
++    declared_size > rbsp_payload_len
++        && (declared_size == ebsp_payload_len || declared_size == ebsp_payload_len + 1)
++}
++
+ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+     let anjv_range = find_anjv_at_end(data);
+ 
+@@ -333,6 +421,40 @@ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+             });
+             previous_nal_header = None;
+             offset = end;
++        } else if check_forbidden_zero_bit(header) && (header & 0x1f) == NAL_TYPE_SEI {
++            let nal_start = if start > offset && data[start - 1] == 0 {
++                start - 1
++            } else {
++                start
++            };
++            let next_start = data[header_offset + 1..]
++                .windows(START_CODE.len())
++                .position(|window| window == START_CODE)
++                .map(|rel| {
++                    let pos = header_offset + 1 + rel;
++                    if pos > header_offset + 1 && data[pos - 1] == 0 {
++                        pos - 1
++                    } else {
++                        pos
++                    }
++                })
++                .unwrap_or(data.len());
++            let nal_end = anjv_range
++                .as_ref()
++                .map(|r| next_start.min(r.start))
++                .unwrap_or(next_start);
++            if is_ebsp_sized_truncated_sei_nal(&data[header_offset..nal_end]) {
++                ranges.push(Trailer {
++                    kind: TrailerKind::TruncatedSei,
++                    range: nal_start..nal_end,
++                    avc_length: None,
++                });
++                previous_nal_header = None;
++                offset = nal_end;
++            } else {
++                previous_nal_header = Some(header_offset);
++                offset = header_offset + 1;
++            }
+         } else {
+             previous_nal_header = check_forbidden_zero_bit(header).then_some(header_offset);
+             offset = header_offset + 1;
+@@ -366,7 +488,13 @@ fn find_avc_trailers(data: &[u8], length_size: usize) -> Option<Vec<Trailer>> {
+         let nal = data.get(prefix.end..nal_end)?;
+         let (_, payload) = nal.split_first()?;
+ 
+-        if payload.len() >= B2_TRAILER_SIZE
++        if is_ebsp_sized_truncated_sei_nal(nal) {
++            trailers.push(Trailer {
++                kind: TrailerKind::TruncatedSei,
++                range: prefix.start..nal_end,
++                avc_length: None,
++            });
++        } else if payload.len() >= B2_TRAILER_SIZE
+             && matches_acti_b2(&data[nal_end - B2_TRAILER_SIZE..nal_end])
+         {
+             let trailer_start = nal_end - B2_TRAILER_SIZE;
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index 2b18ab11d..323fd1986 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -328,3 +328,90 @@ fn passes_malformed_avc_au_with_anjv_unchanged() {
+         }
+     }
+ }
++
++fn ebsp_escape(rbsp: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(rbsp.len() + rbsp.len() / 2);
++    let mut zero_count = 0usize;
++    for &b in rbsp {
++        if zero_count >= 2 && b <= 3 {
++            out.push(3);
++            zero_count = 0;
++        }
++        out.push(b);
++        if b == 0 {
++            zero_count += 1;
++        } else {
++            zero_count = 0;
++        }
++    }
++    out
++}
++
++fn build_sei_nal(payload_type: u8, declared_size: usize, ebsp_payload: &[u8]) -> Vec<u8> {
++    let mut nal = vec![0x06, payload_type];
++    let mut rem = declared_size;
++    while rem >= 0xff {
++        nal.push(0xff);
++        rem -= 0xff;
++    }
++    nal.push(rem as u8);
++    nal.extend_from_slice(ebsp_payload);
++    nal.push(0x80);
++    nal
++}
++
++#[test]
++fn drops_ebsp_sized_truncated_sei_type5_in_byte_stream() {
++    let mut h = byte_stream_harness();
++
++    // Mirrors a 241-byte RBSP payload of mostly zeros whose EBSP-escaped length
++    // is 315 bytes (74 emulation prevention 0x03 bytes inserted).
++    let mut rbsp = vec![0u8; 241];
++    rbsp[0] = 0x10;
++    rbsp[1] = 0x32;
++    let ebsp = ebsp_escape(&rbsp);
++    assert!(ebsp.len() > rbsp.len());
++
++    let broken_sei = build_sei_nal(5, ebsp.len(), &ebsp);
++
++    for start_code in [&[0, 0, 1][..], &[0, 0, 0, 1][..]] {
++        let mut buf = gst::Buffer::from_slice([start_code, &broken_sei].concat());
++        buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++        assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
++        assert!(h.try_pull().is_none());
++    }
++
++    // Valid SEI type 5 with the exact same escaped payload, but declared_size
++    // set to the unescaped RBSP length, must be preserved.
++    let valid_sei = build_sei_nal(5, rbsp.len(), &ebsp);
++    let valid_input = [&[0, 0, 0, 1][..], &valid_sei].concat();
++    check_buffer(&mut h, valid_input.clone(), &valid_input);
++
++    // Non-type-5 SEI must be preserved even if malformed.
++    let other_sei = build_sei_nal(1, ebsp.len(), &ebsp);
++    let other_input = [&[0, 0, 0, 1][..], &other_sei].concat();
++    check_buffer(&mut h, other_input.clone(), &other_input);
++}
++
++#[test]
++fn strips_ebsp_sized_truncated_sei_from_avc_au() {
++    let sps: &[u8] = &[0x67, 0x42, 0x00, 0x1e, 0x80];
++    let pps: &[u8] = &[0x68, 0xce, 0x80];
++    let idr: &[u8] = &[0x65, 0x88, 0x80];
++
++    let rbsp = vec![0u8; 64];
++    let ebsp = ebsp_escape(&rbsp);
++    let broken_sei = build_sei_nal(5, ebsp.len(), &ebsp);
++
++    let input_nals = [sps, pps, broken_sei.as_slice(), idr];
++    let expected_nals = [sps, pps, idr];
++
++    for length_size in [2, 4] {
++        let input = avc_au(length_size, &input_nals);
++        let expected = avc_au(length_size, &expected_nals);
++        for stream_format in ["avc", "avc3"] {
++            let mut h = avc_harness(stream_format, length_size);
++            check_buffer(&mut h, input.clone(), &expected);
++        }
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+
