@@ -25,6 +25,8 @@
 #include <gst/cuda/gstcuda-private.h>
 #include <gst/cuda/gstcudaloader-private.h>
 
+#include <cerrno>
+
 #ifdef G_OS_WIN32
 #include <gst/d3d11/gstd3d11.h>
 #include <wrl.h>
@@ -688,11 +690,22 @@ gst_cuda_context_get_memory_pool (GstCudaContext * ctx)
 
     if (gst_cuda_context_push (ctx)) {
       if (gst_cuda_result (CuMemPoolCreate (&created, &props))) {
-        /* Keep reserved chunks in the pool instead of trimming back to the OS
-         * on every stream sync; trimming below the active working set causes
-         * repeated page-table unmap/remap lock convoys across streams. Callers
-         * that want a lower cap can tune it via gst_cuda_memory_pool_set_release_threshold(). */
+        /* Keep release threshold at G_MAXUINT64 by default to avoid OS unmap/
+         * remap lock convoys on multi-GiB NVDEC workloads; callers can set
+         * GST_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB (in MiB; 0 = unlimited) to cap
+         * idle pool retention. */
         guint64 threshold = G_MAXUINT64;
+        const gchar *env_mb = g_getenv ("GST_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB");
+        if (env_mb && env_mb[0] != '\0' && g_ascii_isdigit (env_mb[0])) {
+          gchar *endptr = nullptr;
+          errno = 0;
+          guint64 parsed = g_ascii_strtoull (env_mb, &endptr, 10);
+          if (errno == 0 && endptr != env_mb && *endptr == '\0' &&
+              parsed <= G_MAXUINT64 / (1024ULL * 1024ULL)) {
+            threshold =
+                (parsed == 0) ? G_MAXUINT64 : (parsed * 1024ULL * 1024ULL);
+          }
+        }
         int allow_internal_deps = 0;
 
         gst_cuda_result (CuMemPoolSetAttribute (created,
