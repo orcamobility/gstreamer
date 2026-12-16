@@ -1,0 +1,303 @@
+From cdc5525a702d3acee3a9833e43ca64491785a63c Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Wed, 16 Dec 2026 22:04:17 +0530
+Subject: [PATCH] h264corrector: Drop truncated coded slice NALs
+
+Some IP cameras intermittently emit tiny coded slice NALs (e.g. a 3-byte
+0x41 0x01 0xc0 non-IDR slice) that end before the three mandatory
+leading ue(v) fields of slice_header() (first_mb_in_slice, slice_type,
+pic_parameter_set_id) can be parsed.
+
+Drop coded slice NALs (types 1 and 5) whose RBSP runs out of bits before
+those three fields in both byte-stream and AVC/AVC3 modes.
+---
+ video/h264/src/corrector/imp.rs | 161 ++++++++++++++++++++++++++++----
+ video/h264/tests/corrector.rs   |  59 ++++++++++++
+ 2 files changed, 204 insertions(+), 16 deletions(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index d3c6d4a84..98a2f9710 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -25,8 +25,13 @@ const B2_TRAILER_SIZE: usize = 44;
+ const ANJV_TRAILER_SIZE: usize = 16;
+ const ANJV_MAGIC: [u8; 4] = [0x4d, 0x3c, 0x2b, 0x1a];
+ const ANJV_MAX_GOP_OFFSET: u32 = 4096;
++const NAL_TYPE_SLICE: u8 = 1;
++const NAL_TYPE_IDR: u8 = 5;
+ const NAL_TYPE_SEI: u8 = 6;
+ const SEI_TYPE_USER_DATA_UNREGISTERED: usize = 5;
++// Three ue(v) fields (<= 31 leading zeros each) take at most 24 RBSP bytes, or
++// <= 36 EBSP bytes with worst-case emulation prevention.
++const MAX_SLICE_HEADER_PREFIX_BYTES: usize = 40;
+ 
+ #[derive(Default)]
+ pub struct H264Corrector {
+@@ -47,6 +52,7 @@ enum TrailerKind {
+     ActiB2,
+     Anjv,
+     TruncatedSei,
++    TruncatedSlice,
+ }
+ 
+ impl TrailerKind {
+@@ -55,6 +61,7 @@ impl TrailerKind {
+             Self::ActiB2 => "ACTi B2",
+             Self::Anjv => "ANJV",
+             Self::TruncatedSei => "truncated SEI",
++            Self::TruncatedSlice => "truncated slice",
+         }
+     }
+ }
+@@ -387,6 +394,104 @@ fn is_ebsp_sized_truncated_sei_nal(nal: &[u8]) -> bool {
+         && (declared_size == ebsp_payload_len || declared_size == ebsp_payload_len + 1)
+ }
+ 
++struct RbspBitReader<'a> {
++    data: &'a [u8],
++    byte_pos: usize,
++    zero_count: usize,
++    current_byte: u8,
++    bits_left: u8,
++}
++
++impl<'a> RbspBitReader<'a> {
++    fn new(ebsp: &'a [u8]) -> Self {
++        Self {
++            data: ebsp,
++            byte_pos: 0,
++            zero_count: 0,
++            current_byte: 0,
++            bits_left: 0,
++        }
++    }
++
++    fn next_rbsp_byte(&mut self) -> Option<u8> {
++        while let Some(&b) = self.data.get(self.byte_pos) {
++            self.byte_pos += 1;
++            if self.zero_count >= 2 && b == 0x03 {
++                self.zero_count = 0;
++                continue;
++            }
++            if b == 0 {
++                self.zero_count += 1;
++            } else {
++                self.zero_count = 0;
++            }
++            return Some(b);
++        }
++        None
++    }
++
++    fn read_bit(&mut self) -> Option<u8> {
++        if self.bits_left == 0 {
++            self.current_byte = self.next_rbsp_byte()?;
++            self.bits_left = 8;
++        }
++        self.bits_left -= 1;
++        Some((self.current_byte >> self.bits_left) & 1)
++    }
++
++    fn skip_ue(&mut self) -> Option<()> {
++        let mut leading_zeros = 0u8;
++        loop {
++            let bit = self.read_bit()?;
++            if bit == 1 {
++                break;
++            }
++            leading_zeros += 1;
++            if leading_zeros > 31 {
++                return None;
++            }
++        }
++        for _ in 0..leading_zeros {
++            self.read_bit()?;
++        }
++        Some(())
++    }
++}
++
++// Matches a coded slice NAL (type 1 or 5) that is truncated before the three
++// mandatory leading ue(v) fields of slice_header() (first_mb_in_slice,
++// slice_type, pic_parameter_set_id).
++fn is_truncated_slice_nal(nal: &[u8]) -> bool {
++    let Some((&header, ebsp)) = nal.split_first() else {
++        return false;
++    };
++    if !check_forbidden_zero_bit(header) || !matches!(header & 0x1f, NAL_TYPE_SLICE | NAL_TYPE_IDR)
++    {
++        return false;
++    }
++
++    let mut reader = RbspBitReader::new(ebsp);
++    reader.skip_ue().is_none() || reader.skip_ue().is_none() || reader.skip_ue().is_none()
++}
++
++fn next_nal_end(data: &[u8], search_from: usize, anjv_range: Option<&Range<usize>>) -> usize {
++    let next_start = data[search_from..]
++        .windows(START_CODE.len())
++        .position(|window| window == START_CODE)
++        .map(|rel| {
++            let pos = search_from + rel;
++            if pos > search_from && data[pos - 1] == 0 {
++                pos - 1
++            } else {
++                pos
++            }
++        })
++        .unwrap_or(data.len());
++    anjv_range
++        .map(|r| next_start.min(r.start))
++        .unwrap_or(next_start)
++}
++
+ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+     let anjv_range = find_anjv_at_end(data);
+ 
+@@ -436,22 +541,7 @@ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+             } else {
+                 start
+             };
+-            let next_start = data[header_offset + 1..]
+-                .windows(START_CODE.len())
+-                .position(|window| window == START_CODE)
+-                .map(|rel| {
+-                    let pos = header_offset + 1 + rel;
+-                    if pos > header_offset + 1 && data[pos - 1] == 0 {
+-                        pos - 1
+-                    } else {
+-                        pos
+-                    }
+-                })
+-                .unwrap_or(data.len());
+-            let nal_end = anjv_range
+-                .as_ref()
+-                .map(|r| next_start.min(r.start))
+-                .unwrap_or(next_start);
++            let nal_end = next_nal_end(data, header_offset + 1, anjv_range.as_ref());
+             if is_ebsp_sized_truncated_sei_nal(&data[header_offset..nal_end]) {
+                 ranges.push(Trailer {
+                     kind: TrailerKind::TruncatedSei,
+@@ -464,6 +554,39 @@ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+                 previous_nal_header = Some(header_offset);
+                 offset = header_offset + 1;
+             }
++        } else if check_forbidden_zero_bit(header)
++            && matches!(header & 0x1f, NAL_TYPE_SLICE | NAL_TYPE_IDR)
++        {
++            let prefix_limit = data
++                .len()
++                .min(header_offset + 1 + MAX_SLICE_HEADER_PREFIX_BYTES);
++            let prefix_end = next_nal_end(
++                &data[..prefix_limit],
++                header_offset + 1,
++                anjv_range.as_ref(),
++            );
++            if is_truncated_slice_nal(&data[header_offset..prefix_end]) {
++                let nal_start = if start > offset && data[start - 1] == 0 {
++                    start - 1
++                } else {
++                    start
++                };
++                let nal_end = if prefix_end < prefix_limit {
++                    prefix_end
++                } else {
++                    next_nal_end(data, header_offset + 1, anjv_range.as_ref())
++                };
++                ranges.push(Trailer {
++                    kind: TrailerKind::TruncatedSlice,
++                    range: nal_start..nal_end,
++                    avc_length: None,
++                });
++                previous_nal_header = None;
++                offset = nal_end;
++            } else {
++                previous_nal_header = Some(header_offset);
++                offset = header_offset + 1;
++            }
+         } else {
+             previous_nal_header = check_forbidden_zero_bit(header).then_some(header_offset);
+             offset = header_offset + 1;
+@@ -503,6 +626,12 @@ fn find_avc_trailers(data: &[u8], length_size: usize) -> Option<Vec<Trailer>> {
+                 range: prefix.start..nal_end,
+                 avc_length: None,
+             });
++        } else if is_truncated_slice_nal(nal) {
++            trailers.push(Trailer {
++                kind: TrailerKind::TruncatedSlice,
++                range: prefix.start..nal_end,
++                avc_length: None,
++            });
+         } else if matches_acti_b2_nal(nal) {
+             trailers.push(Trailer {
+                 kind: TrailerKind::ActiB2,
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index 425457d45..6acf24e8f 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -441,3 +441,62 @@ fn drops_standalone_b2_trailer_nal() {
+         }
+     }
+ }
++
++#[test]
++fn drops_truncated_slice_nal_in_byte_stream() {
++    let mut h = byte_stream_harness();
++
++    // Exact 3-byte non-IDR slice (41 01 c0) emitted by Sony cameras:
++    // first_mb_in_slice=223 leaves only 1 bit, so slice_type cannot be read.
++    let truncated_nals: &[&[u8]] = &[
++        &[0x41, 0x01, 0xc0],
++        &[0x65, 0x01, 0xc0],
++        &[0x41],
++        &[0x41, 0x00],
++        &[0x41, 0x00, 0x00, 0x03, 0x01, 0xc0],
++        &[0x41, 0x00, 0x00, 0x00, 0x00, 0xff],
++    ];
++
++    for nal in truncated_nals {
++        for start_code in [&[0, 0, 1][..], &[0, 0, 0, 1][..]] {
++            let mut buf = gst::Buffer::from_slice([start_code, nal].concat());
++            buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++            assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
++            assert!(h.try_pull().is_none());
++        }
++    }
++
++    // Truncated slice followed by a valid slice in the same buffer strips only
++    // the truncated slice.
++    check_buffer(
++        &mut h,
++        [&[0, 0, 0, 1, 0x41, 0x01, 0xc0][..], SLICE].concat(),
++        SLICE,
++    );
++
++    // Valid short slices must be preserved.
++    check_buffer(&mut h, SLICE.to_vec(), SLICE);
++    check_buffer(&mut h, IDR.to_vec(), IDR);
++}
++
++#[test]
++fn strips_truncated_slice_from_avc_au() {
++    let sps: &[u8] = &[0x67, 0x42, 0x00, 0x1e, 0x80];
++    let idr: &[u8] = &[0x65, 0x88, 0x80];
++    let truncated_slice: &[u8] = &[0x41, 0x01, 0xc0];
++
++    for length_size in [1, 2, 4] {
++        let input = avc_au(length_size, &[sps, truncated_slice, idr]);
++        let expected = avc_au(length_size, &[sps, idr]);
++        for stream_format in ["avc", "avc3"] {
++            let mut h = avc_harness(stream_format, length_size);
++            check_buffer(&mut h, input.clone(), &expected);
++
++            let solo = avc_au(length_size, &[truncated_slice]);
++            let mut buf = gst::Buffer::from_slice(solo);
++            buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++            assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
++            assert!(h.try_pull().is_none());
++        }
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+
