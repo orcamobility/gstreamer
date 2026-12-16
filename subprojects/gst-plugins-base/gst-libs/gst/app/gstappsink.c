@@ -169,8 +169,6 @@ struct _GstAppSinkPrivate
 
   Callbacks *callbacks;
   GstAppSinkSimpleCallbacks *simple_callbacks;
-
-  GstSample *sample;
 };
 
 GST_DEBUG_CATEGORY_STATIC (app_sink_debug);
@@ -772,7 +770,7 @@ gst_app_sink_init (GstAppSink * appsink)
   g_mutex_init (&priv->mutex);
   g_cond_init (&priv->cond);
   priv->queue = gst_vec_deque_new (16);
-  priv->sample = gst_sample_new (NULL, NULL, NULL, NULL);
+  gst_segment_init (&priv->last_segment, GST_FORMAT_TIME);
 
   priv->emit_signals = DEFAULT_PROP_EMIT_SIGNALS;
   priv->max_buffers = DEFAULT_PROP_MAX_BUFFERS;
@@ -811,10 +809,6 @@ gst_app_sink_dispose (GObject * obj)
   gst_buffer_replace (&priv->preroll_buffer, NULL);
   gst_caps_replace (&priv->preroll_caps, NULL);
   gst_caps_replace (&priv->last_caps, NULL);
-  if (priv->sample) {
-    gst_sample_unref (priv->sample);
-    priv->sample = NULL;
-  }
   g_mutex_unlock (&priv->mutex);
 
   g_clear_pointer (&callbacks, callbacks_unref);
@@ -991,18 +985,6 @@ gst_app_sink_unlock_stop (GstBaseSink * bsink)
 }
 
 static void
-gst_app_sink_clear_sample_contents (GstAppSink * appsink)
-{
-  GstAppSinkPrivate *priv = appsink->priv;
-
-  priv->sample = gst_sample_make_writable (priv->sample);
-  gst_sample_set_buffer (priv->sample, NULL);
-  gst_sample_set_buffer_list (priv->sample, NULL);
-  gst_sample_set_caps (priv->sample, NULL);
-  gst_sample_set_segment (priv->sample, NULL);
-}
-
-static void
 gst_app_sink_flush_unlocked (GstAppSink * appsink)
 {
   GstMiniObject *obj;
@@ -1016,7 +998,7 @@ gst_app_sink_flush_unlocked (GstAppSink * appsink)
 
   gst_queue_status_info_reset (&priv->queue_status_info);
 
-  gst_app_sink_clear_sample_contents (appsink);
+  gst_segment_init (&priv->last_segment, GST_FORMAT_TIME);
   gst_caps_replace (&priv->last_caps, NULL);
   g_cond_signal (&priv->cond);
   priv->in = priv->out = priv->dropped = 0;
@@ -1035,7 +1017,6 @@ gst_app_sink_start (GstBaseSink * psink)
   priv->started = TRUE;
   gst_segment_init (&priv->preroll_segment, GST_FORMAT_TIME);
   gst_segment_init (&priv->last_segment, GST_FORMAT_TIME);
-  gst_app_sink_clear_sample_contents (appsink);
   priv->in = priv->out = priv->dropped = 0;
   g_mutex_unlock (&priv->mutex);
 
@@ -1059,7 +1040,6 @@ gst_app_sink_stop (GstBaseSink * psink)
   gst_caps_replace (&priv->last_caps, NULL);
   gst_segment_init (&priv->preroll_segment, GST_FORMAT_UNDEFINED);
   gst_segment_init (&priv->last_segment, GST_FORMAT_UNDEFINED);
-  gst_app_sink_clear_sample_contents (appsink);
   priv->in = priv->out = priv->dropped = 0;
   g_mutex_unlock (&priv->mutex);
 
@@ -1309,14 +1289,10 @@ dequeue_object (GstAppSink * appsink)
         gst_event_parse_caps (event, &caps);
         GST_DEBUG_OBJECT (appsink, "activating caps %" GST_PTR_FORMAT, caps);
         gst_caps_replace (&priv->last_caps, caps);
-        priv->sample = gst_sample_make_writable (priv->sample);
-        gst_sample_set_caps (priv->sample, priv->last_caps);
         break;
       }
       case GST_EVENT_SEGMENT:
         gst_event_copy_segment (event, &priv->last_segment);
-        priv->sample = gst_sample_make_writable (priv->sample);
-        gst_sample_set_segment (priv->sample, &priv->last_segment);
         GST_DEBUG_OBJECT (appsink, "activated segment %" GST_SEGMENT_FORMAT,
             &priv->last_segment);
         break;
@@ -1371,8 +1347,6 @@ restart:
   if (G_UNLIKELY (!priv->last_caps &&
           gst_pad_has_current_caps (GST_BASE_SINK_PAD (psink)))) {
     priv->last_caps = gst_pad_get_current_caps (GST_BASE_SINK_PAD (psink));
-    priv->sample = gst_sample_make_writable (priv->sample);
-    gst_sample_set_caps (priv->sample, priv->last_caps);
     GST_DEBUG_OBJECT (appsink, "activating pad caps %" GST_PTR_FORMAT,
         priv->last_caps);
   }
@@ -2517,18 +2491,16 @@ gst_app_sink_try_pull_object (GstAppSink * appsink, GstClockTime timeout)
   if (GST_IS_BUFFER (obj)) {
     GST_DEBUG_OBJECT (appsink, "we have a buffer %p", obj);
     priv->out += 1;
-    priv->sample = gst_sample_make_writable (priv->sample);
-    gst_sample_set_buffer_list (priv->sample, NULL);
-    gst_sample_set_buffer (priv->sample, GST_BUFFER_CAST (obj));
-    ret = GST_MINI_OBJECT_CAST (gst_sample_ref (priv->sample));
+    ret = GST_MINI_OBJECT_CAST (gst_sample_new (GST_BUFFER_CAST (obj),
+            priv->last_caps, &priv->last_segment, NULL));
     gst_mini_object_unref (obj);
   } else if (GST_IS_BUFFER_LIST (obj)) {
+    GstSample *sample;
     GST_DEBUG_OBJECT (appsink, "we have a list %p", obj);
     priv->out += gst_buffer_list_length (GST_BUFFER_LIST_CAST (obj));
-    priv->sample = gst_sample_make_writable (priv->sample);
-    gst_sample_set_buffer (priv->sample, NULL);
-    gst_sample_set_buffer_list (priv->sample, GST_BUFFER_LIST_CAST (obj));
-    ret = GST_MINI_OBJECT_CAST (gst_sample_ref (priv->sample));
+    sample = gst_sample_new (NULL, priv->last_caps, &priv->last_segment, NULL);
+    gst_sample_set_buffer_list (sample, GST_BUFFER_LIST_CAST (obj));
+    ret = GST_MINI_OBJECT_CAST (sample);
     gst_mini_object_unref (obj);
   } else {
     ret = obj;
