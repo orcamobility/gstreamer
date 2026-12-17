@@ -46,7 +46,7 @@ G_BEGIN_DECLS
 typedef struct _GstVtdec GstVtdec;
 typedef struct _GstVtdecClass GstVtdecClass;
 
-#define GST_VTDEC_DPB_MAX_SIZE 16
+#define GST_VTDEC_REORDER_QUEUE_MAX_SIZE 16
 
 struct _GstVtdec
 {
@@ -59,7 +59,7 @@ struct _GstVtdec
   GstGLContextHelper *ctxh;
 
   GstVecDeque *reorder_queue;
-  gint dbp_size;
+  int reorder_queue_size;
   GMutex queue_mutex;
   GCond queue_cond;
 

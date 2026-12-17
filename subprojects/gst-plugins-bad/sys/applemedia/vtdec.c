@@ -197,11 +197,11 @@ static void gst_vtdec_session_output_callback (void
     *decompression_output_ref_con, void *source_frame_ref_con, OSStatus status,
     VTDecodeInfoFlags info_flags, CVImageBufferRef image_buffer, CMTime pts,
     CMTime duration);
-static gboolean compute_h264_decode_picture_buffer_size (GstVtdec * vtdec,
+static gboolean compute_h264_reorder_queue_size (GstVtdec * vtdec,
     GstBuffer * codec_data, int *length);
-static gboolean compute_hevc_decode_picture_buffer_size (GstVtdec * vtdec,
+static gboolean compute_hevc_reorder_queue_size (GstVtdec * vtdec,
     GstBuffer * codec_data, int *length);
-static gboolean gst_vtdec_compute_dpb_size (GstVtdec * vtdec,
+static gboolean gst_vtdec_compute_reorder_queue_size (GstVtdec * vtdec,
     CMVideoCodecType cm_format, GstBuffer * codec_data);
 static gboolean gst_vtdec_check_vp9_support (GstVtdec * vtdec);
 static gboolean gst_vtdec_build_vp9_vpcc_from_caps (GstVtdec * vtdec,
@@ -415,8 +415,9 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
   GstVideoDecoder *decoder = GST_VIDEO_DECODER (vtdec);
 
   g_mutex_lock (&vtdec->queue_mutex);
-  while (gst_vec_deque_get_length (vtdec->reorder_queue) <= vtdec->dbp_size
-      && !vtdec->pause_task && !vtdec->is_flushing && !vtdec->is_draining) {
+  while (gst_vec_deque_get_length (vtdec->reorder_queue) <=
+      vtdec->reorder_queue_size && !vtdec->pause_task && !vtdec->is_flushing
+      && !vtdec->is_draining) {
     g_cond_wait (&vtdec->queue_cond, &vtdec->queue_mutex);
   }
 
@@ -434,14 +435,15 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
   /* push a buffer if there are enough frames to guarantee
    * that we push in PTS order, or if we're draining/flushing */
   while ((gst_vec_deque_get_length (vtdec->reorder_queue) >
-          vtdec->dbp_size) || vtdec->is_flushing || vtdec->is_draining) {
+          vtdec->reorder_queue_size) || vtdec->is_flushing
+      || vtdec->is_draining) {
     gboolean is_flushing = vtdec->is_flushing;
 
     frame = gst_vec_deque_pop_head (vtdec->reorder_queue);
     g_cond_signal (&vtdec->queue_cond);
     g_mutex_unlock (&vtdec->queue_mutex);
 
-    /* we need to check this in case dpb_size=0 (jpeg for
+    /* we need to check this in case reorder_queue_size=0 (jpeg for
      * example) or we're draining/flushing */
     if (frame) {
       if (frame->flags & VTDEC_FRAME_FLAG_ERROR) {
@@ -895,8 +897,9 @@ gst_vtdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
   gst_video_info_from_caps (&vtdec->video_info, state->caps);
 
   if (negotiate_now &&
-      !gst_vtdec_compute_dpb_size (vtdec, cm_format, state->codec_data)) {
-    GST_INFO_OBJECT (vtdec, "Failed to compute DPB size");
+      !gst_vtdec_compute_reorder_queue_size (vtdec, cm_format,
+          state->codec_data)) {
+    GST_INFO_OBJECT (vtdec, "Failed to compute reorder queue size");
     return FALSE;
   }
 
@@ -1097,10 +1100,11 @@ gst_vtdec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
         goto drop;
       }
 
-      /* Compute DPB size and set latency for AV1 */
-      if (!gst_vtdec_compute_dpb_size (vtdec, kCMVideoCodecType_AV1,
+      /* Compute reorder queue size and set latency for AV1 */
+      if (!gst_vtdec_compute_reorder_queue_size (vtdec, kCMVideoCodecType_AV1,
               vtdec->input_state->codec_data)) {
-        GST_ERROR_OBJECT (vtdec, "Failed to compute DPB size for AV1");
+        GST_ERROR_OBJECT (vtdec,
+            "Failed to compute reorder queue size for AV1");
         ret = GST_FLOW_NOT_NEGOTIATED;
         goto drop;
       }
@@ -1172,7 +1176,7 @@ gst_vtdec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   GST_VIDEO_DECODER_STREAM_UNLOCK (vtdec);
   g_mutex_lock (&vtdec->queue_mutex);
   while ((gst_vec_deque_get_length (vtdec->reorder_queue) >
-          vtdec->dbp_size * 2 + 1 || vtdec->is_draining)
+          vtdec->reorder_queue_size * 2 + 1 || vtdec->is_draining)
       && !vtdec->is_flushing) {
     g_cond_wait (&vtdec->queue_cond, &vtdec->queue_mutex);
   }
@@ -1899,26 +1903,27 @@ get_dpb_max_mb_s_from_level (GstVtdec * vtdec, int level)
 }
 
 static gboolean
-gst_vtdec_compute_dpb_size (GstVtdec * vtdec,
+gst_vtdec_compute_reorder_queue_size (GstVtdec * vtdec,
     CMVideoCodecType cm_format, GstBuffer * codec_data)
 {
   if (cm_format == kCMVideoCodecType_H264) {
-    if (!compute_h264_decode_picture_buffer_size (vtdec, codec_data,
-            &vtdec->dbp_size)) {
+    if (!compute_h264_reorder_queue_size (vtdec, codec_data,
+            &vtdec->reorder_queue_size)) {
       return FALSE;
     }
   } else if (cm_format == kCMVideoCodecType_HEVC) {
-    if (!compute_hevc_decode_picture_buffer_size (vtdec, codec_data,
-            &vtdec->dbp_size)) {
+    if (!compute_hevc_reorder_queue_size (vtdec, codec_data,
+            &vtdec->reorder_queue_size)) {
       return FALSE;
     }
   } else if (cm_format == kCMVideoCodecType_AV1) {
-    vtdec->dbp_size = GST_AV1_NUM_REF_FRAMES;
+    vtdec->reorder_queue_size = GST_AV1_NUM_REF_FRAMES;
   } else {
-    vtdec->dbp_size = 0;
+    vtdec->reorder_queue_size = 0;
   }
 
-  GST_DEBUG_OBJECT (vtdec, "Calculated DPB size: %d", vtdec->dbp_size);
+  GST_DEBUG_OBJECT (vtdec, "Calculated reorder queue size: %d",
+      vtdec->reorder_queue_size);
   return TRUE;
 }
 
@@ -1944,8 +1949,8 @@ parse_h264_decoder_config_record (GstVtdec * vtdec, GstBuffer * codec_data,
 }
 
 static gboolean
-get_h264_dpb_size_from_sps (GstVtdec * vtdec, GstH264NalUnit * nalu,
-    gint * dpb_size)
+get_h264_reorder_queue_size_from_sps (GstVtdec * vtdec, GstH264NalUnit * nalu,
+    int *reorder_queue_size)
 {
   GstH264ParserResult result;
   GstH264SPS sps;
@@ -1971,7 +1976,7 @@ get_h264_dpb_size_from_sps (GstVtdec * vtdec, GstH264NalUnit * nalu,
   width_mb = sps.width / 16;
   height_mb = sps.height / 16;
   max_dpb_frames = MIN (max_dpb_mbs / (width_mb * height_mb),
-      GST_VTDEC_DPB_MAX_SIZE);
+      GST_VTDEC_REORDER_QUEUE_MAX_SIZE);
 
   if (sps.vui_parameters_present_flag
       && sps.vui_parameters.bitstream_restriction_flag)
@@ -1982,20 +1987,20 @@ get_h264_dpb_size_from_sps (GstVtdec * vtdec, GstH264NalUnit * nalu,
    * See https://chromium-review.googlesource.com/c/chromium/src/+/760276/
    */
   max_dpb_size = MAX (max_dpb_frames, sps.num_ref_frames);
-  if (max_dpb_size > GST_VTDEC_DPB_MAX_SIZE) {
+  if (max_dpb_size > GST_VTDEC_REORDER_QUEUE_MAX_SIZE) {
     GST_WARNING_OBJECT (vtdec, "Too large calculated DPB size %d",
         max_dpb_size);
-    max_dpb_size = GST_VTDEC_DPB_MAX_SIZE;
+    max_dpb_size = GST_VTDEC_REORDER_QUEUE_MAX_SIZE;
   }
 
-  *dpb_size = max_dpb_size;
+  *reorder_queue_size = max_dpb_size;
 
   gst_h264_sps_clear (&sps);
   return TRUE;
 }
 
 static gboolean
-compute_h264_decode_picture_buffer_size (GstVtdec * vtdec,
+compute_h264_reorder_queue_size (GstVtdec * vtdec,
     GstBuffer * codec_data, gint * length)
 {
   GstH264DecoderConfigRecord *config = NULL;
@@ -2028,8 +2033,8 @@ compute_h264_decode_picture_buffer_size (GstVtdec * vtdec,
     if (nalu->type != GST_H264_NAL_SPS)
       continue;
 
-    if (!get_h264_dpb_size_from_sps (vtdec, nalu, &new_length))
-      GST_WARNING_OBJECT (vtdec, "Failed to get DPB size from SPS");
+    if (!get_h264_reorder_queue_size_from_sps (vtdec, nalu, &new_length))
+      GST_WARNING_OBJECT (vtdec, "Failed to get reorder queue size from SPS");
     else
       *length = MAX (*length, new_length);
   }
@@ -2040,14 +2045,14 @@ out:
 }
 
 static gboolean
-compute_hevc_decode_picture_buffer_size (GstVtdec * vtdec,
+compute_hevc_reorder_queue_size (GstVtdec * vtdec,
     GstBuffer * codec_data, int *length)
 {
   /* This value should be level dependent (table A.8)
    * but let's assume the maximum possible one for simplicity. */
   const gint max_luma_ps = 35651584;
   const gint max_dpb_pic_buf = 6;
-  gint max_dbp_size, pic_size_samples_y;
+  int max_reorder_queue_size, pic_size_samples_y;
 
   if (vtdec->video_info.width == 0 || vtdec->video_info.height == 0)
     return FALSE;
@@ -2055,15 +2060,15 @@ compute_hevc_decode_picture_buffer_size (GstVtdec * vtdec,
   /* A.4.2 */
   pic_size_samples_y = vtdec->video_info.width * vtdec->video_info.height;
   if (pic_size_samples_y <= (max_luma_ps >> 2))
-    max_dbp_size = max_dpb_pic_buf * 4;
+    max_reorder_queue_size = max_dpb_pic_buf * 4;
   else if (pic_size_samples_y <= (max_luma_ps >> 1))
-    max_dbp_size = max_dpb_pic_buf * 2;
+    max_reorder_queue_size = max_dpb_pic_buf * 2;
   else if (pic_size_samples_y <= ((3 * max_luma_ps) >> 2))
-    max_dbp_size = (max_dpb_pic_buf * 4) / 3;
+    max_reorder_queue_size = (max_dpb_pic_buf * 4) / 3;
   else
-    max_dbp_size = max_dpb_pic_buf;
+    max_reorder_queue_size = max_dpb_pic_buf;
 
-  *length = MIN (max_dbp_size, 16);
+  *length = MIN (max_reorder_queue_size, GST_VTDEC_REORDER_QUEUE_MAX_SIZE);
   return TRUE;
 }
 
@@ -2080,10 +2085,10 @@ gst_vtdec_set_latency (GstVtdec * vtdec)
 
   frame_duration = gst_util_uint64_scale (GST_SECOND,
       vtdec->video_info.fps_d, vtdec->video_info.fps_n);
-  latency = frame_duration * vtdec->dbp_size;
+  latency = frame_duration * vtdec->reorder_queue_size;
 
   GST_INFO_OBJECT (vtdec, "setting latency frames:%d time:%" GST_TIME_FORMAT,
-      vtdec->dbp_size, GST_TIME_ARGS (latency));
+      vtdec->reorder_queue_size, GST_TIME_ARGS (latency));
   gst_video_decoder_set_latency (GST_VIDEO_DECODER (vtdec), latency, latency);
 }
 
