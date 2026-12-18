@@ -67,6 +67,7 @@ struct _GstVtdec
   /* protected by queue_mutex */
   gboolean is_flushing;
   gboolean is_draining;
+  gboolean session_drained;
   gboolean pause_task;
   
   /* protected by the STREAM_LOCK */

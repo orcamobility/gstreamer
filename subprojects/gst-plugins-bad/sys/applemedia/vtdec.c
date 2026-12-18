@@ -333,6 +333,7 @@ gst_vtdec_start (GstVideoDecoder * decoder)
 
   vtdec->is_flushing = FALSE;
   vtdec->is_draining = FALSE;
+  vtdec->session_drained = FALSE;
   vtdec->downstream_ret = GST_FLOW_OK;
   g_atomic_int_set (&vtdec->require_reset, FALSE);
   vtdec->reorder_queue = gst_vec_deque_new (0);
@@ -418,14 +419,14 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
   g_mutex_lock (&vtdec->queue_mutex);
   while (gst_vec_deque_get_length (vtdec->reorder_queue) <=
       vtdec->reorder_queue_size && !vtdec->pause_task && !vtdec->is_flushing
-      && !vtdec->is_draining) {
+      && !vtdec->session_drained) {
     g_cond_wait (&vtdec->queue_cond, &vtdec->queue_mutex);
   }
 
   /* If we're currently draining/flushing,
    * make sure to not pause before we output all the frames */
   if (vtdec->pause_task &&
-      ((!vtdec->is_flushing && !vtdec->is_draining) ||
+      ((!vtdec->is_flushing && !vtdec->session_drained) ||
           gst_vec_deque_is_empty (vtdec->reorder_queue))) {
     GST_DEBUG_OBJECT (vtdec, "pausing output loop as requested");
     g_mutex_unlock (&vtdec->queue_mutex);
@@ -437,11 +438,11 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
    * that we push in PTS order, or if we're draining/flushing */
   while ((gst_vec_deque_get_length (vtdec->reorder_queue) >
           vtdec->reorder_queue_size) || vtdec->is_flushing
-      || vtdec->is_draining) {
+      || vtdec->session_drained) {
     gboolean is_flushing = vtdec->is_flushing;
 
     frame = gst_vec_deque_pop_head (vtdec->reorder_queue);
-    g_cond_signal (&vtdec->queue_cond);
+    g_cond_broadcast (&vtdec->queue_cond);
     g_mutex_unlock (&vtdec->queue_mutex);
 
     /* we need to check this in case reorder_queue_size=0 (jpeg for
@@ -488,7 +489,7 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
     if (!vtdec->is_flushing) {
       GST_DEBUG_OBJECT (vtdec, "setting flushing flag");
       vtdec->is_flushing = TRUE;
-      g_cond_signal (&vtdec->queue_cond);
+      g_cond_broadcast (&vtdec->queue_cond);
     }
 
     g_mutex_unlock (&vtdec->queue_mutex);
@@ -521,7 +522,7 @@ gst_vtdec_pause_output_loop (GstVtdec * vtdec, gboolean flush)
   vtdec->pause_task = TRUE;
   if (flush)
     vtdec->is_flushing = TRUE;
-  g_cond_signal (&vtdec->queue_cond);
+  g_cond_broadcast (&vtdec->queue_cond);
   g_mutex_unlock (&vtdec->queue_mutex);
 
   gst_pad_pause_task (GST_VIDEO_DECODER_SRC_PAD (vtdec));
@@ -989,7 +990,7 @@ gst_vtdec_sink_event (GstVideoDecoder * decoder, GstEvent * event)
 
       g_mutex_lock (&vtdec->queue_mutex);
       vtdec->is_flushing = TRUE;
-      g_cond_signal (&vtdec->queue_cond);
+      g_cond_broadcast (&vtdec->queue_cond);
       g_mutex_unlock (&vtdec->queue_mutex);
       break;
     default:
@@ -1813,7 +1814,7 @@ gst_vtdec_session_output_callback (void *decompression_output_ref_con,
   GST_LOG ("pushed frame %d, queue length %" G_GSIZE_FORMAT,
       frame->decode_frame_number,
       gst_vec_deque_get_length (vtdec->reorder_queue));
-  g_cond_signal (&vtdec->queue_cond);
+  g_cond_broadcast (&vtdec->queue_cond);
   g_mutex_unlock (&vtdec->queue_mutex);
 }
 
@@ -1821,6 +1822,7 @@ static GstFlowReturn
 gst_vtdec_drain_decoder (GstVideoDecoder * decoder, gboolean flush)
 {
   GstVtdec *vtdec = GST_VTDEC (decoder);
+  VTDecompressionSessionRef session;
   OSStatus vt_status;
 
   GST_DEBUG_OBJECT (vtdec, "drain_decoder, flushing: %d", flush);
@@ -1845,7 +1847,7 @@ gst_vtdec_drain_decoder (GstVideoDecoder * decoder, gboolean flush)
     GST_DEBUG_OBJECT (vtdec, "setting draining flag");
     vtdec->is_draining = TRUE;
   }
-  g_cond_signal (&vtdec->queue_cond);
+  g_cond_broadcast (&vtdec->queue_cond);
   g_mutex_unlock (&vtdec->queue_mutex);
 
   if (!gst_vtdec_ensure_output_loop (vtdec)) {
@@ -1853,16 +1855,27 @@ gst_vtdec_drain_decoder (GstVideoDecoder * decoder, gboolean flush)
     return GST_FLOW_ERROR;
   }
 
+  session = (VTDecompressionSessionRef) CFRetain (vtdec->session);
+
   GST_DEBUG_OBJECT (vtdec, "draining VT session");
   GST_VIDEO_DECODER_STREAM_UNLOCK (vtdec);
-  vt_status = VTDecompressionSessionWaitForAsynchronousFrames (vtdec->session);
+  vt_status = VTDecompressionSessionWaitForAsynchronousFrames (session);
+  CFRelease (session);
   if (vt_status != noErr) {
     GST_WARNING_OBJECT (vtdec,
         "VTDecompressionSessionWaitForAsynchronousFrames returned %d",
         (int) vt_status);
   }
 
-  /* This will only pause after all frames are out because is_flushing/is_draining=TRUE */
+  if (!flush) {
+    g_mutex_lock (&vtdec->queue_mutex);
+    GST_DEBUG_OBJECT (vtdec, "setting session drained flag");
+    vtdec->session_drained = TRUE;
+    g_cond_broadcast (&vtdec->queue_cond);
+    g_mutex_unlock (&vtdec->queue_mutex);
+  }
+
+  /* This will only pause after all frames are out because is_flushing/session_drained=TRUE */
   gst_vtdec_pause_output_loop (vtdec, FALSE);
   GST_VIDEO_DECODER_STREAM_LOCK (vtdec);
 
@@ -1871,10 +1884,11 @@ gst_vtdec_drain_decoder (GstVideoDecoder * decoder, gboolean flush)
     GST_DEBUG_OBJECT (vtdec, "clearing flushing flag");
     vtdec->is_flushing = FALSE;
   } else {
-    GST_DEBUG_OBJECT (vtdec, "clearing draining flag");
+    GST_DEBUG_OBJECT (vtdec, "clearing draining flags");
     vtdec->is_draining = FALSE;
+    vtdec->session_drained = FALSE;
   }
-  g_cond_signal (&vtdec->queue_cond);
+  g_cond_broadcast (&vtdec->queue_cond);
   g_mutex_unlock (&vtdec->queue_mutex);
 
   GST_DEBUG_OBJECT (vtdec, "output thread returned %s",
