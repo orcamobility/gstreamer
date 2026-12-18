@@ -1,0 +1,440 @@
+From bd225a34b5150969c8f071b6b53d73661500bec4 Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Sat, 19 Dec 2026 04:38:55 +0530
+Subject: [PATCH] h264corrector: Drop split ACTi B2 trailer NAL pairs
+
+When an ACTi camera sits behind an RTSP proxy/VMS, a false 00 00 01 or
+00 00 00 01 start code inside the unescaped 41-byte B2 trailer payload
+(for example when the frame-size low byte is 0x01 right after the leading
+zero bytes) causes the proxy to split the trailer across two consecutive
+standalone NAL units whose lengths plus the swallowed 3- or 4-byte start
+code sum to 41 (e.g. a 2-byte b2 05 head followed by a 35-byte tail).
+
+Drop both halves of a split ACTi B2 trailer in byte-stream mode (tracking
+the expected remaining length and buffer PTS across consecutive buffers,
+requiring matching PTS and no DISCONT on the tail, propagating DISCONT
+across any dropped buffer, and clearing state on non-matching buffers,
+FlushStop, StreamStart, Segment, Gap, Eos, set_caps, and stop) and in
+AVC/AVC3 access units.
+---
+ video/h264/src/corrector/imp.rs | 186 +++++++++++++++++++++++++++++---
+ video/h264/tests/corrector.rs   | 132 +++++++++++++++++++++++
+ 2 files changed, 306 insertions(+), 12 deletions(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index 9801d4072..5f9be3b16 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -22,6 +22,7 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
+ 
+ const START_CODE: [u8; 3] = [0, 0, 1];
+ const B2_TRAILER_SIZE: usize = 44;
++const B2_NAL_SIZE: usize = B2_TRAILER_SIZE - START_CODE.len();
+ const ANJV_TRAILER_SIZE: usize = 16;
+ const ANJV_MAGIC: [u8; 4] = [0x4d, 0x3c, 0x2b, 0x1a];
+ const ANJV_MAX_GOP_OFFSET: u32 = 4096;
+@@ -33,9 +34,36 @@ const SEI_TYPE_USER_DATA_UNREGISTERED: usize = 5;
+ // <= 36 EBSP bytes with worst-case emulation prevention.
+ const MAX_SLICE_HEADER_PREFIX_BYTES: usize = 40;
+ 
++#[derive(Clone, Copy)]
++struct PendingActiB2 {
++    remaining: usize,
++    pts: Option<gst::ClockTime>,
++}
++
++impl PendingActiB2 {
++    fn new(head_len: usize, pts: Option<gst::ClockTime>) -> Self {
++        Self {
++            remaining: B2_NAL_SIZE - head_len,
++            pts,
++        }
++    }
++
++    fn matches_tail(&self, nal_len: usize) -> bool {
++        nal_len + START_CODE.len() == self.remaining
++            || nal_len + START_CODE.len() + 1 == self.remaining
++    }
++}
++
++#[derive(Default)]
++struct State {
++    stream_format: StreamFormat,
++    pending_acti_b2: Option<PendingActiB2>,
++    pending_discont: bool,
++}
++
+ #[derive(Default)]
+ pub struct H264Corrector {
+-    stream_format: AtomicRefCell<StreamFormat>,
++    state: AtomicRefCell<State>,
+ }
+ 
+ #[derive(Clone, Copy, Default)]
+@@ -178,26 +206,103 @@ impl BaseTransformImpl for H264Corrector {
+             _ => return Err(gst::loggable_error!(CAT, "Unsupported H.264 stream format")),
+         };
+ 
+-        *self.stream_format.borrow_mut() = stream_format;
++        let mut state = self.state.borrow_mut();
++        state.stream_format = stream_format;
++        state.pending_acti_b2 = None;
+ 
+         Ok(())
+     }
+ 
++    fn stop(&self) -> Result<(), gst::ErrorMessage> {
++        *self.state.borrow_mut() = State::default();
++        Ok(())
++    }
++
++    fn sink_event(&self, event: gst::Event) -> bool {
++        match event.view() {
++            gst::EventView::FlushStop(_) | gst::EventView::StreamStart(_) => {
++                let mut state = self.state.borrow_mut();
++                state.pending_acti_b2 = None;
++                state.pending_discont = false;
++            }
++            gst::EventView::Segment(_) | gst::EventView::Gap(_) | gst::EventView::Eos(_) => {
++                self.state.borrow_mut().pending_acti_b2 = None;
++            }
++            _ => (),
++        }
++        self.parent_sink_event(event)
++    }
++
+     fn transform_ip(
+         &self,
+         buffer: &mut gst::BufferRef,
+     ) -> Result<gst::FlowSuccess, gst::FlowError> {
+-        let stream_format = *self.stream_format.borrow();
++        let is_discont = buffer.flags().contains(gst::BufferFlags::DISCONT);
++        let pts = buffer.pts();
++        let (stream_format, pending_acti_b2, pending_discont) = {
++            let mut state = self.state.borrow_mut();
++            (
++                state.stream_format,
++                state.pending_acti_b2.take(),
++                state.pending_discont,
++            )
++        };
++
++        let drop_buffer = |this: &Self| -> Result<gst::FlowSuccess, gst::FlowError> {
++            if is_discont || pending_discont {
++                this.state.borrow_mut().pending_discont = true;
++            }
++            Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED)
++        };
++
+         let trailers = {
+             let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+-            let Some(trailers) = find_trailers(stream_format, map.as_slice()) else {
+-                return Ok(gst::FlowSuccess::Ok);
+-            };
+-            trailers
++            let data = map.as_slice();
++            if matches!(stream_format, StreamFormat::ByteStream)
++                && let Some(nal) = standalone_byte_stream_nal(data)
++            {
++                if let Some(pending) = pending_acti_b2
++                    && !is_discont
++                    && pts_compatible(pending.pts, pts)
++                    && pending.matches_tail(nal.len())
++                {
++                    gst::debug!(
++                        CAT,
++                        imp = self,
++                        "Dropping trailing fragment of split ACTi B2 trailer"
++                    );
++                    return drop_buffer(self);
++                }
++                if matches_acti_b2_split_head(nal) {
++                    self.state.borrow_mut().pending_acti_b2 =
++                        Some(PendingActiB2::new(nal.len(), pts));
++                    gst::debug!(
++                        CAT,
++                        imp = self,
++                        "Dropping leading fragment of split ACTi B2 trailer"
++                    );
++                    return drop_buffer(self);
++                }
++            }
++            find_trailers(stream_format, data)
++        };
++
++        let Some(trailers) = trailers else {
++            if pending_discont {
++                self.state.borrow_mut().pending_discont = false;
++                buffer.set_flags(gst::BufferFlags::DISCONT);
++            }
++            return Ok(gst::FlowSuccess::Ok);
+         };
+ 
+         match trailers.as_slice() {
+-            [] => return Ok(gst::FlowSuccess::Ok),
++            [] => {
++                if pending_discont {
++                    self.state.borrow_mut().pending_discont = false;
++                    buffer.set_flags(gst::BufferFlags::DISCONT);
++                }
++                return Ok(gst::FlowSuccess::Ok);
++            }
+             [trailer] if trailer.avc_length.is_none() && trailer.range.end == buffer.size() => {
+                 gst::debug!(
+                     CAT,
+@@ -206,9 +311,13 @@ impl BaseTransformImpl for H264Corrector {
+                     trailer.kind.as_str()
+                 );
+                 if trailer.range.start == 0 {
+-                    return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
++                    return drop_buffer(self);
+                 }
+                 buffer.set_size(trailer.range.start);
++                if pending_discont {
++                    self.state.borrow_mut().pending_discont = false;
++                    buffer.set_flags(gst::BufferFlags::DISCONT);
++                }
+                 return Ok(gst::FlowSuccess::Ok);
+             }
+             _ => (),
+@@ -246,10 +355,14 @@ impl BaseTransformImpl for H264Corrector {
+         };
+ 
+         if size == 0 {
+-            return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
++            return drop_buffer(self);
+         }
+ 
+         buffer.set_size(size);
++        if pending_discont {
++            self.state.borrow_mut().pending_discont = false;
++            buffer.set_flags(gst::BufferFlags::DISCONT);
++        }
+ 
+         Ok(gst::FlowSuccess::Ok)
+     }
+@@ -263,7 +376,7 @@ fn find_trailers(stream_format: StreamFormat, data: &[u8]) -> Option<Vec<Trailer
+ }
+ 
+ fn matches_acti_b2_nal(nal: &[u8]) -> bool {
+-    nal.len() == B2_TRAILER_SIZE - START_CODE.len()
++    nal.len() == B2_NAL_SIZE
+         && nal[0] == 0xb2
+         // Accept H.264 (0x05) and other video types for mislabeled trailers.
+         && matches!(nal[1], 0x01 | 0x04 | 0x05)
+@@ -271,6 +384,38 @@ fn matches_acti_b2_nal(nal: &[u8]) -> bool {
+         && nal[3] == 0
+ }
+ 
++// When an ACTi B2 trailer's unescaped payload contains one or more false
++// 00 00 01 or 00 00 00 01 start codes (for example when the frame-size low
++// byte is 0x01 right after the leading zero bytes), an RTSP proxy packetizes
++// it as consecutive NAL units whose lengths plus the swallowed 3- or 4-byte
++// start codes sum to B2_NAL_SIZE (41).
++fn matches_acti_b2_split_head(nal: &[u8]) -> bool {
++    nal.len() >= 2
++        && nal.len() + START_CODE.len() < B2_NAL_SIZE
++        && nal[0] == 0xb2
++        && matches!(nal[1], 0x01 | 0x04 | 0x05)
++        && (nal.len() <= 3 || nal[3] == 0)
++}
++
++fn pts_compatible(expected: Option<gst::ClockTime>, actual: Option<gst::ClockTime>) -> bool {
++    match (expected, actual) {
++        (Some(a), Some(b)) => a == b,
++        _ => true,
++    }
++}
++
++fn standalone_byte_stream_nal(data: &[u8]) -> Option<&[u8]> {
++    let zeros = data.iter().take_while(|&&b| b == 0).count();
++    if zeros < 2 || data.get(zeros) != Some(&1) {
++        return None;
++    }
++    let body = &data[zeros + 1..];
++    if body.is_empty() || body.windows(START_CODE.len()).any(|w| w == START_CODE) {
++        return None;
++    }
++    Some(body)
++}
++
+ fn matches_acti_b2(data: &[u8]) -> bool {
+     debug_assert_eq!(data.len(), B2_TRAILER_SIZE);
+ 
+@@ -688,6 +833,7 @@ fn find_byte_stream_trailers(data: &[u8]) -> Vec<Trailer> {
+ fn find_avc_trailers(data: &[u8], length_size: usize) -> Option<Vec<Trailer>> {
+     let mut trailers = Vec::new();
+     let mut offset = 0;
++    let mut pending_acti_b2: Option<PendingActiB2> = None;
+ 
+     while offset < data.len() {
+         let prefix = offset..offset.checked_add(length_size)?;
+@@ -698,8 +844,24 @@ fn find_avc_trailers(data: &[u8], length_size: usize) -> Option<Vec<Trailer>> {
+         let nal_end = prefix.end.checked_add(length as usize)?;
+         let nal = data.get(prefix.end..nal_end)?;
+         let (_, payload) = nal.split_first()?;
++        let pending_b2 = pending_acti_b2.take();
+ 
+-        if is_unescaped_sei_nal(nal) {
++        if let Some(pending) = pending_b2
++            && pending.matches_tail(nal.len())
++        {
++            trailers.push(Trailer {
++                kind: TrailerKind::ActiB2,
++                range: prefix.start..nal_end,
++                avc_length: None,
++            });
++        } else if matches_acti_b2_split_head(nal) {
++            pending_acti_b2 = Some(PendingActiB2::new(nal.len(), None));
++            trailers.push(Trailer {
++                kind: TrailerKind::ActiB2,
++                range: prefix.start..nal_end,
++                avc_length: None,
++            });
++        } else if is_unescaped_sei_nal(nal) {
+             trailers.push(Trailer {
+                 kind: TrailerKind::UnescapedSei,
+                 range: prefix.start..nal_end,
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index f4b32fca5..765510e00 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -557,3 +557,135 @@ fn strips_unescaped_sei_from_avc_au() {
+         }
+     }
+ }
++
++#[test]
++fn drops_split_acti_b2_trailer_nals() {
++    let mut h = byte_stream_harness();
++
++    // Real 4-byte-start-code split captured from an ACTi camera behind an RTSP
++    // proxy: 00 00 00 01 inside the B2 trailer splits the 41-byte NAL into a
++    // 2-byte head (b2 05) and a 35-byte tail (8c 00 00 ...).
++    let head_4: &[u8] = &[0xb2, 0x05];
++    let tail_4: &[u8] = &[
++        0x8c, 0x00, 0x00, 0xb1, 0x84, 0x25, 0x6b, 0x0c, 0x01, 0x00, 0x0f, 0xc1, 0x3e, 0x47, 0x00,
++        0x4c, 0x0e, 0x00, 0x07, 0xb1, 0x84, 0x25, 0x6b, 0xea, 0x26, 0x0e, 0x00, 0x00, 0x00, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x00,
++    ];
++    // 3-byte-start-code split: 3-byte head (b2 05 00) + 35-byte tail.
++    let head_3: &[u8] = &[0xb2, 0x05, 0x00];
++    let tail_3 = tail_4;
++    // Tail whose first byte is 0x67 (frame size 0x6701 = 26369 B) must still
++    // be dropped so it is not misinterpreted as an SPS.
++    let mut tail_sps_byte = tail_4.to_vec();
++    tail_sps_byte[0] = 0x67;
++
++    for (head, tail) in [
++        (head_4, tail_4),
++        (head_3, tail_3),
++        (head_4, tail_sps_byte.as_slice()),
++    ] {
++        for start_code in [&[0, 0, 1][..], &[0, 0, 0, 1][..]] {
++            let mut buf1 = gst::Buffer::from_slice([start_code, head].concat());
++            buf1.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++            assert_eq!(h.push(buf1), Ok(gst::FlowSuccess::Ok));
++            assert!(h.try_pull().is_none());
++
++            let mut buf2 = gst::Buffer::from_slice([start_code, tail].concat());
++            buf2.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++            assert_eq!(h.push(buf2), Ok(gst::FlowSuccess::Ok));
++            assert!(h.try_pull().is_none());
++        }
++        // Subsequent valid slice passes through untouched.
++        check_buffer(&mut h, SLICE.to_vec(), SLICE);
++    }
++
++    // Different PTS on the next 35-byte buffer (e.g. tail lost in transit)
++    // must NOT be dropped.
++    let mut valid_35b_slice = vec![0, 0, 0, 1, 0x41, 0x9a, 0x24];
++    valid_35b_slice.resize(4 + 35, 0x11);
++    let mut head_buf = gst::Buffer::from_slice([&[0, 0, 0, 1][..], head_4].concat());
++    head_buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++    assert_eq!(h.push(head_buf), Ok(gst::FlowSuccess::Ok));
++    assert!(h.try_pull().is_none());
++    let mut next_frame = gst::Buffer::from_slice(valid_35b_slice.clone());
++    next_frame
++        .get_mut()
++        .unwrap()
++        .set_pts(gst::ClockTime::from_seconds(2));
++    assert_eq!(h.push(next_frame), Ok(gst::FlowSuccess::Ok));
++    let out = h.pull().unwrap();
++    assert_eq!(out.map_readable().unwrap().as_slice(), valid_35b_slice);
++
++    // DISCONT on the buffer following a split head prevents matching as a tail,
++    // and DISCONT on a dropped split head propagates to the next emitted buffer.
++    let mut discont_head = gst::Buffer::from_slice([&[0, 0, 0, 1][..], head_4].concat());
++    {
++        let buf = discont_head.get_mut().unwrap();
++        buf.set_pts(gst::ClockTime::SECOND);
++        buf.set_flags(gst::BufferFlags::DISCONT);
++    }
++    assert_eq!(h.push(discont_head), Ok(gst::FlowSuccess::Ok));
++    assert!(h.try_pull().is_none());
++    let mut discont_next = gst::Buffer::from_slice(valid_35b_slice.clone());
++    {
++        let buf = discont_next.get_mut().unwrap();
++        buf.set_pts(gst::ClockTime::SECOND);
++        buf.set_flags(gst::BufferFlags::DISCONT);
++    }
++    assert_eq!(h.push(discont_next), Ok(gst::FlowSuccess::Ok));
++    let out = h.pull().unwrap();
++    assert!(out.flags().contains(gst::BufferFlags::DISCONT));
++    assert_eq!(out.map_readable().unwrap().as_slice(), valid_35b_slice);
++
++    // DISCONT propagation from a dropped buffer onto a clean subsequent slice.
++    let mut discont_head2 = gst::Buffer::from_slice([&[0, 0, 0, 1][..], head_4].concat());
++    {
++        let buf = discont_head2.get_mut().unwrap();
++        buf.set_pts(gst::ClockTime::SECOND);
++        buf.set_flags(gst::BufferFlags::DISCONT);
++    }
++    assert_eq!(h.push(discont_head2), Ok(gst::FlowSuccess::Ok));
++    assert!(h.try_pull().is_none());
++    let mut clean_slice = gst::Buffer::from_slice(SLICE);
++    clean_slice
++        .get_mut()
++        .unwrap()
++        .set_pts(gst::ClockTime::from_seconds(2));
++    assert_eq!(h.push(clean_slice), Ok(gst::FlowSuccess::Ok));
++    let out = h.pull().unwrap();
++    assert!(out.flags().contains(gst::BufferFlags::DISCONT));
++    assert_eq!(out.map_readable().unwrap().as_slice(), SLICE);
++
++    // Non-matching buffer clears pending state so a later 35-byte buffer with
++    // the same PTS is preserved.
++    let mut head_buf = gst::Buffer::from_slice([&[0, 0, 0, 1][..], head_4].concat());
++    head_buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++    assert_eq!(h.push(head_buf), Ok(gst::FlowSuccess::Ok));
++    assert!(h.try_pull().is_none());
++    check_buffer(&mut h, SLICE.to_vec(), SLICE);
++    check_buffer(&mut h, valid_35b_slice.clone(), &valid_35b_slice);
++
++    // Gap event clears pending state.
++    let mut head_buf = gst::Buffer::from_slice([&[0, 0, 0, 1][..], head_4].concat());
++    head_buf.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++    assert_eq!(h.push(head_buf), Ok(gst::FlowSuccess::Ok));
++    assert!(h.try_pull().is_none());
++    assert!(h.push_event(gst::event::Gap::new(gst::ClockTime::SECOND, None)));
++    check_buffer(&mut h, valid_35b_slice.clone(), &valid_35b_slice);
++
++    // Split B2 NAL pairs inside an AVC/AVC3 AU are removed.
++    let sps: &[u8] = &[0x67, 0x42, 0x00, 0x1e, 0x80];
++    let idr: &[u8] = &[0x65, 0x88, 0x80];
++    for length_size in [1, 2, 4] {
++        for split_au in [
++            avc_au(length_size, &[sps, idr, head_4, tail_4]),
++            avc_au(length_size, &[sps, idr, head_3, tail_3]),
++        ] {
++            let expected = avc_au(length_size, &[sps, idr]);
++            for stream_format in ["avc", "avc3"] {
++                let mut h = avc_harness(stream_format, length_size);
++                check_buffer(&mut h, split_au.clone(), &expected);
++            }
++        }
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+
