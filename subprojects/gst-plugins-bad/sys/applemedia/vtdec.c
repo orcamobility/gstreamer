@@ -633,8 +633,6 @@ gst_vtdec_negotiate (GstVideoDecoder * decoder)
   GST_DEBUG_OBJECT (decoder, "negotiating");
 
   vtdec = GST_VTDEC (decoder);
-  if (vtdec->session)
-    gst_vtdec_drain_decoder (GST_VIDEO_DECODER_CAST (vtdec), FALSE);
 
   output_state = gst_video_decoder_get_output_state (GST_VIDEO_DECODER (vtdec));
   if (output_state) {
@@ -669,6 +667,9 @@ gst_vtdec_negotiate (GstVideoDecoder * decoder)
     gst_caps_unref (peercaps);
   } else {
     caps = peercaps;
+
+    if (vtdec->session)
+      gst_vtdec_drain_decoder (GST_VIDEO_DECODER_CAST (vtdec), FALSE);
   }
 
   caps = gst_caps_truncate (gst_caps_make_writable (caps));
@@ -900,6 +901,9 @@ gst_vtdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
         "waiting for AV1 sequence header before negotiation");
     negotiate_now = FALSE;
   }
+
+  if (vtdec->session)
+    gst_vtdec_drain_decoder (decoder, FALSE);
 
   gst_video_info_from_caps (&vtdec->video_info, state->caps);
 
