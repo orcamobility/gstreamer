@@ -417,9 +417,11 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
   GstVideoDecoder *decoder = GST_VIDEO_DECODER (vtdec);
 
   g_mutex_lock (&vtdec->queue_mutex);
-  while (gst_vec_deque_get_length (vtdec->reorder_queue) <=
-      vtdec->reorder_queue_size && !vtdec->pause_task && !vtdec->is_flushing
-      && !vtdec->session_drained) {
+  while (!vtdec->pause_task &&
+      (gst_vec_deque_is_empty (vtdec->reorder_queue) ||
+          (gst_vec_deque_get_length (vtdec->reorder_queue) <=
+              vtdec->reorder_queue_size && !vtdec->is_flushing
+              && !vtdec->session_drained))) {
     g_cond_wait (&vtdec->queue_cond, &vtdec->queue_mutex);
   }
 
