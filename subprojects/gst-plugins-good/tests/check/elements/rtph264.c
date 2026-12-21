@@ -1605,6 +1605,219 @@ GST_START_TEST (test_rtph264pay_avc_delta_unit_single_nal_multiple_memories)
 
 GST_END_TEST;
 
+static GstBuffer *
+make_rtp_h264_packet (guint16 seqnum, guint32 rtptime, gboolean marker,
+    const guint8 * payload, gsize payload_len)
+{
+  GstBuffer *buf;
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+
+  buf = gst_rtp_buffer_new_allocate (payload_len, 0, 0);
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_payload_type (&rtp, 96);
+  gst_rtp_buffer_set_seq (&rtp, seqnum);
+  gst_rtp_buffer_set_timestamp (&rtp, rtptime);
+  gst_rtp_buffer_set_marker (&rtp, marker);
+  memcpy (gst_rtp_buffer_get_payload (&rtp), payload, payload_len);
+  gst_rtp_buffer_unmap (&rtp);
+
+  return buf;
+}
+
+GST_START_TEST (test_rtph264depay_fu_a_repeated_start_and_single_nal_tail)
+{
+  GstHarness *h = gst_harness_new ("rtph264depay");
+  GstBuffer *buffer;
+  GstMapInfo map;
+  /* Frame 1: FU-A Start (valid P-slice header: 0x9a -> first_mb=0,
+   * slice_type=5), repeated FU-A Start with invalid slice_type
+   * (0x80 0x60 0x03 -> first_mb=0, slice_type=383 > 9), then FU-A End. */
+  const guint8 f1_p1[] = { 0x5c, 0x81, 0x9a, 0x01, 0x02 };
+  const guint8 f1_p2[] = { 0x5c, 0x81, 0x80, 0x60, 0x03 };
+  const guint8 f1_p3[] = { 0x5c, 0x41, 0x04, 0x05 };
+  const guint8 expected_f1[] = {
+    0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x01, 0x02, 0x80, 0x60, 0x03, 0x04,
+    0x05
+  };
+  /* Frame 2: FU-A Start, repeated FU-A Start, then trailing single-NAL packet
+   * (0x41) with marker=1 instead of FU-A End. */
+  const guint8 f2_p1[] = { 0x5c, 0x81, 0x9a, 0x11, 0x12 };
+  const guint8 f2_p2[] = { 0x5c, 0x81, 0xaa, 0xbb };
+  const guint8 f2_tail[] = { 0x41, 0xcc, 0xdd, 0xee };
+  const guint8 expected_f2[] = {
+    0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x11, 0x12, 0xaa, 0xbb, 0xcc, 0xdd,
+    0xee
+  };
+
+  gst_harness_set_caps_str (h,
+      "application/x-rtp,media=video,clock-rate=90000,encoding-name=H264",
+      "video/x-h264,alignment=nal,stream-format=byte-stream");
+
+  /* Frame 1 */
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (100, 90000, FALSE, f1_p1, sizeof (f1_p1))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (101, 90000, FALSE, f1_p2, sizeof (f1_p2))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (102, 90000, TRUE, f1_p3, sizeof (f1_p3))),
+      GST_FLOW_OK);
+
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h), 1);
+  buffer = gst_harness_pull (h);
+  fail_unless (GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_MARKER));
+  fail_unless (gst_buffer_map (buffer, &map, GST_MAP_READ));
+  fail_unless_equals_int (map.size, sizeof (expected_f1));
+  fail_unless (memcmp (map.data, expected_f1, sizeof (expected_f1)) == 0);
+  gst_buffer_unmap (buffer, &map);
+  gst_buffer_unref (buffer);
+
+  /* Frame 2 with single-NAL tail */
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (103, 180000, FALSE, f2_p1, sizeof (f2_p1))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (104, 180000, FALSE, f2_p2, sizeof (f2_p2))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (105, 180000, TRUE, f2_tail, sizeof (f2_tail))),
+      GST_FLOW_OK);
+
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h), 1);
+  buffer = gst_harness_pull (h);
+  fail_unless (GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_MARKER));
+  fail_unless (gst_buffer_map (buffer, &map, GST_MAP_READ));
+  fail_unless_equals_int (map.size, sizeof (expected_f2));
+  fail_unless (memcmp (map.data, expected_f2, sizeof (expected_f2)) == 0);
+  gst_buffer_unmap (buffer, &map);
+  gst_buffer_unref (buffer);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtph264depay_fu_a_single_nal_tail_disabled)
+{
+  GstHarness *h = gst_harness_new ("rtph264depay");
+  GstBuffer *buffer;
+  const guint8 f1_p1[] = { 0x5c, 0x81, 0x9a, 0x01, 0x02 };
+  const guint8 f1_tail[] = { 0x41, 0x80, 0x60, 0x03 };
+
+  g_object_set (h->element, "ignore-repeated-fu-start", FALSE, NULL);
+  gst_harness_set_caps_str (h,
+      "application/x-rtp,media=video,clock-rate=90000,encoding-name=H264",
+      "video/x-h264,alignment=nal,stream-format=byte-stream");
+
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (200, 90000, FALSE, f1_p1, sizeof (f1_p1))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (201, 90000, TRUE, f1_tail, sizeof (f1_tail))),
+      GST_FLOW_OK);
+
+  /* With ignore-repeated-fu-start=FALSE, the open FU-A is flushed and the
+   * single-NAL packet is emitted as a separate NAL unit. */
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h), 2);
+  buffer = gst_harness_pull (h);
+  gst_buffer_unref (buffer);
+  buffer = gst_harness_pull (h);
+  fail_unless (GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_MARKER));
+  gst_buffer_unref (buffer);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtph264depay_fu_a_single_nal_tail_mismatch)
+{
+  GstHarness *h = gst_harness_new ("rtph264depay");
+  GstBuffer *buffer;
+  const guint8 f1_p1[] = { 0x5c, 0x81, 0x9a, 0x01, 0x02 };
+  const guint8 f1_p2[] = { 0x5c, 0x81, 0x80, 0x60, 0x03 };
+  const guint8 f1_p3[] = { 0x5c, 0x41, 0x04, 0x05 };
+  /* Next frame has an open FU-A followed by a single-NAL with a different
+   * RTP timestamp: must NOT be merged. */
+  const guint8 f2_p1[] = { 0x5c, 0x81, 0x9a, 0x11, 0x12 };
+  const guint8 f3_single[] = { 0x41, 0x9a, 0x22, 0x23 };
+
+  gst_harness_set_caps_str (h,
+      "application/x-rtp,media=video,clock-rate=90000,encoding-name=H264",
+      "video/x-h264,alignment=nal,stream-format=byte-stream");
+
+  /* Trigger repeated_fu_start_detected */
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (300, 90000, FALSE, f1_p1, sizeof (f1_p1))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (301, 90000, FALSE, f1_p2, sizeof (f1_p2))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (302, 90000, TRUE, f1_p3, sizeof (f1_p3))),
+      GST_FLOW_OK);
+  buffer = gst_harness_pull (h);
+  gst_buffer_unref (buffer);
+
+  /* Open FU-A at rtptime=180000, then single-NAL at rtptime=270000 */
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (303, 180000, FALSE, f2_p1, sizeof (f2_p1))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (304, 270000, TRUE, f3_single,
+              sizeof (f3_single))), GST_FLOW_OK);
+
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h), 2);
+  buffer = gst_harness_pull (h);
+  gst_buffer_unref (buffer);
+  buffer = gst_harness_pull (h);
+  gst_buffer_unref (buffer);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtph264depay_fu_a_single_nal_tail_direct_detect)
+{
+  GstHarness *h = gst_harness_new ("rtph264depay");
+  GstBuffer *buffer;
+  GstMapInfo map;
+  /* First frame directly triggers detection on an invalid single-NAL tail
+   * (0x80 0x60 0x03 -> first_mb=0, slice_type=383 > 9) without any prior
+   * repeated FU-A Start packet. */
+  const guint8 f1_p1[] = { 0x5c, 0x81, 0x9a, 0x01, 0x02 };
+  const guint8 f1_tail[] = { 0x41, 0x80, 0x60, 0x03 };
+  const guint8 expected[] = {
+    0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x01, 0x02, 0x80, 0x60, 0x03
+  };
+
+  gst_harness_set_caps_str (h,
+      "application/x-rtp,media=video,clock-rate=90000,encoding-name=H264",
+      "video/x-h264,alignment=nal,stream-format=byte-stream");
+
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (400, 90000, FALSE, f1_p1, sizeof (f1_p1))),
+      GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          make_rtp_h264_packet (401, 90000, TRUE, f1_tail, sizeof (f1_tail))),
+      GST_FLOW_OK);
+
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h), 1);
+  buffer = gst_harness_pull (h);
+  fail_unless (GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_MARKER));
+  fail_unless (gst_buffer_map (buffer, &map, GST_MAP_READ));
+  fail_unless_equals_int (map.size, sizeof (expected));
+  fail_unless (memcmp (map.data, expected, sizeof (expected)) == 0);
+  gst_buffer_unmap (buffer, &map);
+  gst_buffer_unref (buffer);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtph264_suite (void)
 {
@@ -1619,6 +1832,12 @@ rtph264_suite (void)
   tcase_add_test (tc_chain, test_rtph264depay_stap_a_marker);
   tcase_add_test (tc_chain, test_rtph264depay_fu_a);
   tcase_add_test (tc_chain, test_rtph264depay_fu_a_missing_start);
+  tcase_add_test (tc_chain,
+      test_rtph264depay_fu_a_repeated_start_and_single_nal_tail);
+  tcase_add_test (tc_chain,
+      test_rtph264depay_fu_a_single_nal_tail_direct_detect);
+  tcase_add_test (tc_chain, test_rtph264depay_fu_a_single_nal_tail_disabled);
+  tcase_add_test (tc_chain, test_rtph264depay_fu_a_single_nal_tail_mismatch);
 
   tc_chain = tcase_create ("rtph264pay");
   suite_add_tcase (s, tc_chain);

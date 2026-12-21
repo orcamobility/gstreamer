@@ -234,7 +234,8 @@ gst_rtp_h264_depay_class_init (GstRtpH264DepayClass * klass)
    *
    * Detect repeated FU-A Start bits by checking the slice type in a packet
    * that could be a continuation. After detecting an invalid slice type,
-   * treat subsequent matching packets as continuations.
+   * treat subsequent matching FU-A Start packets and matching single-NAL
+   * trailing fragments as continuations.
    *
    * Since: 1.30
    */
@@ -1389,6 +1390,56 @@ gst_rtp_h264_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
 
     GST_DEBUG_OBJECT (rtph264depay, "NRI %d, Type %d %s", nal_ref_idc,
         nal_unit_type, marker ? "marker" : "");
+
+    /* Some buggy payloaders chop a large NAL into sub-chunks and packetize
+     * each sub-chunk independently: sub-chunks larger than MTU become FU-A
+     * packets with repeated S=1 (handled in case 28), while a trailing
+     * sub-chunk that fits in a single packet is emitted as a marked single-NAL
+     * slice packet with the same NAL header and timestamp instead of a FU-A
+     * End packet. When the repeated-Start workaround is active, append the
+     * trailing payload to the open FU-A and finish it. */
+    if (G_UNLIKELY (rtph264depay->ignore_repeated_fu_start &&
+            rtph264depay->current_fu_type == 28 && marker && payload_len > 1 &&
+            (nal_unit_type == 1 || nal_unit_type == 2 || nal_unit_type == 5) &&
+            !rtph264depay->fu_marker &&
+            gst_rtp_buffer_get_timestamp (rtp) == rtph264depay->fu_rtptime &&
+            payload[0] == rtph264depay->fu_nal_header &&
+            gst_rtp_buffer_compare_seqnum (rtph264depay->last_fu_seqnum,
+                gst_rtp_buffer_get_seq (rtp)) == 1)) {
+      guint16 seqnum = gst_rtp_buffer_get_seq (rtp);
+
+      if (!rtph264depay->repeated_fu_start_detected &&
+          gst_rtp_h264_fu_start_has_invalid_slice_type (payload[0],
+              payload + 1, payload_len - 1)) {
+        rtph264depay->repeated_fu_start_detected = TRUE;
+        GST_DEBUG_OBJECT (rtph264depay,
+            "Detected repeated FU-A Start (single-NAL tail) at seqnum %u",
+            seqnum);
+      }
+
+      if (rtph264depay->repeated_fu_start_detected) {
+        GST_DEBUG_OBJECT (rtph264depay,
+            "Appending single-NAL tail to open FU-A at sequence number %u",
+            seqnum);
+        rtph264depay->last_fu_seqnum = seqnum;
+        rtph264depay->fu_marker = marker;
+
+        outsize = payload_len - 1;
+        outbuf = gst_buffer_new_and_alloc (outsize);
+        gst_buffer_fill (outbuf, 0, payload + 1, outsize);
+        gst_rtp_copy_video_meta (rtph264depay, outbuf, rtp->buffer);
+        gst_adapter_push (rtph264depay->adapter, outbuf);
+        outbuf = NULL;
+
+        gst_rtp_h264_finish_fragmentation_unit (rtph264depay);
+        GST_DEBUG_OBJECT (rtph264depay,
+            "End of Fragmentation Unit (single-NAL tail)");
+
+        if (rtph264depay->current_fu_type == 0)
+          gst_rtp_base_depayload_dropped (depayload);
+        return NULL;
+      }
+    }
 
     /* If FU unit was being processed, but the current nal is of a different
      * type.  Assume that the remote payloader is buggy (didn't set the end bit
