@@ -3,6 +3,7 @@ cuda_sources = files([
   'gstcudabufferpool.cpp',
   'gstcudacontext.cpp',
   'gstcudaconverter.cpp',
+  'gstcudaconverter-preproc.cpp',
   'gstcudaloader.cpp',
   'gstcudamemory.cpp',
   'gstcudamemorypool.cpp',
