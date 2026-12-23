@@ -1,6 +1,7 @@
 /* GStreamer
  * Copyright (C) 2020 Igalia, S.L.
  *     Author: Víctor Jáquez <vjaquez@igalia.com>
+ * Copyright (C) 2026 Nirbheek Chauhan
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -28,10 +29,26 @@
 #include <gst/va/vasurfaceimage.h>
 #include <gst/video/video.h>
 #include <va/va_drmcommon.h>
+#include <math.h>
 #include <string.h>
 
 #include "gstvacaps.h"
 #include "gstvadisplay_priv.h"
+
+/* Hardware VA polyphase scalers (such as Intel iHD AVS/SFC) have a fixed tap
+ * window (e.g. 8 taps for luma, 4 for chroma). Beyond ~2.4x single-pass
+ * downscaling the hardware kernel truncates and aliases high-frequency detail;
+ * cascading zero-copy VAMemory passes keeps each stage <= 2.0x per axis. */
+#define GST_VA_FILTER_PYRAMID_THRESHOLD 2.4
+#define GST_VA_FILTER_MAX_PYRAMID_STAGES 5
+
+typedef struct _GstVaPyramidStage
+{
+  guint width;
+  guint height;
+  GstVideoFormat format;
+  GstBufferPool *pool;
+} GstVaPyramidStage;
 
 struct _GstVaFilter
 {
@@ -68,6 +85,8 @@ struct _GstVaFilter
 
   VARectangle input_region;
   VARectangle output_region;
+  GstVideoFormat in_format;
+  GstVideoFormat out_format;
 
   VAProcColorStandardType input_color_standard;
   VAProcColorProperties input_color_properties;
@@ -75,6 +94,10 @@ struct _GstVaFilter
   VAProcColorProperties output_color_properties;
 
   GArray *filters;
+
+  /* Internal VAMemory pools for multi-pass HQ downscaling */
+  GstVaPyramidStage pyramid_stages[GST_VA_FILTER_MAX_PYRAMID_STAGES];
+  guint num_pyramid_stages;
 };
 
 GST_DEBUG_CATEGORY_STATIC (gst_va_filter_debug);
@@ -127,12 +150,15 @@ gst_va_filter_get_property (GObject * object, guint prop_id, GValue * value,
   }
 }
 
+static void _clear_pyramid_stages (GstVaFilter * self);
+
 static void
 gst_va_filter_dispose (GObject * object)
 {
   GstVaFilter *self = GST_VA_FILTER (object);
 
   gst_va_filter_close (self);
+  _clear_pyramid_stages (self);
 
   g_clear_pointer (&self->available_filters, g_array_unref);
   g_clear_pointer (&self->image_formats, g_array_unref);
@@ -172,6 +198,8 @@ gst_va_filter_init (GstVaFilter * self)
   self->min_width = 1;
   self->max_width = G_MAXINT;
   self->background_color = 0xff000000;  /* ARGB black */
+  self->in_format = GST_VIDEO_FORMAT_UNKNOWN;
+  self->out_format = GST_VIDEO_FORMAT_UNKNOWN;
 }
 
 GstVaFilter *
@@ -417,8 +445,12 @@ gst_va_filter_close (GstVaFilter * self)
 
   g_return_val_if_fail (GST_IS_VA_FILTER (self), FALSE);
 
-  if (!gst_va_filter_is_open (self))
+  if (!gst_va_filter_is_open (self)) {
+    _clear_pyramid_stages (self);
     return TRUE;
+  }
+
+  _clear_pyramid_stages (self);
 
   dpy = gst_va_display_get_va_dpy (self->display);
 
@@ -717,7 +749,10 @@ gst_va_filter_install_properties (GstVaFilter * self, GObjectClass * klass)
   /**
   * GstVaPostProc:scale-method
   *
-  * Sets the scale method algorithm to use when resizing.
+  * Sets the scale method algorithm to use when resizing. When set to `hq`
+  * (with default or advanced interpolation), large downscale ratios (> 2.4x)
+  * automatically use multi-pass VAMemory downscaling so each pass stays
+  * within hardware polyphase filter tap limits.
   *
   * Since: 1.22
   */
@@ -1391,6 +1426,8 @@ gboolean
 gst_va_filter_set_video_info (GstVaFilter * self, GstVideoInfo * in_info,
     GstVideoInfo * out_info)
 {
+  gboolean caps_changed;
+
   g_return_val_if_fail (GST_IS_VA_FILTER (self), FALSE);
   g_return_val_if_fail (out_info && in_info, FALSE);
 
@@ -1398,6 +1435,13 @@ gst_va_filter_set_video_info (GstVaFilter * self, GstVideoInfo * in_info,
     return FALSE;
 
   GST_OBJECT_LOCK (self);
+  caps_changed = (self->input_region.width != GST_VIDEO_INFO_WIDTH (in_info)
+      || self->input_region.height != GST_VIDEO_INFO_HEIGHT (in_info)
+      || self->output_region.width != GST_VIDEO_INFO_WIDTH (out_info)
+      || self->output_region.height != GST_VIDEO_INFO_HEIGHT (out_info)
+      || self->in_format != GST_VIDEO_INFO_FORMAT (in_info)
+      || self->out_format != GST_VIDEO_INFO_FORMAT (out_info));
+
   /* *INDENT-OFF* */
   self->input_region = (VARectangle) {
     .width = GST_VIDEO_INFO_WIDTH (in_info),
@@ -1410,6 +1454,9 @@ gst_va_filter_set_video_info (GstVaFilter * self, GstVideoInfo * in_info,
   };
   /* *INDENT-ON* */
 
+  self->in_format = GST_VIDEO_INFO_FORMAT (in_info);
+  self->out_format = GST_VIDEO_INFO_FORMAT (out_info);
+
   _config_color_properties (&self->input_color_standard,
       &self->input_color_properties, in_info,
       self->pipeline_caps.input_color_standards,
@@ -1419,6 +1466,9 @@ gst_va_filter_set_video_info (GstVaFilter * self, GstVideoInfo * in_info,
       self->pipeline_caps.output_color_standards,
       self->pipeline_caps.num_output_color_standards);
   GST_OBJECT_UNLOCK (self);
+
+  if (caps_changed)
+    _clear_pyramid_stages (self);
 
   return TRUE;
 }
@@ -1649,105 +1699,369 @@ _fill_va_sample (GstVaFilter * self, GstVaSample * sample,
   return TRUE;
 }
 
-static gboolean
-_create_pipeline_buffer (GstVaFilter * self, GstVaSample * src,
-    GstVaSample * dst, GArray * filters, VABufferID * buffer)
+static void
+_clear_pyramid_stages (GstVaFilter * self)
 {
-  VADisplay dpy;
-  VAStatus status;
-  VABufferID *va_filters = NULL;
-  VAProcPipelineParameterBuffer params;
-  guint32 num_filters = 0;
+  GstBufferPool *pools[GST_VA_FILTER_MAX_PYRAMID_STAGES] = { NULL, };
+  guint i, n;
 
   GST_OBJECT_LOCK (self);
-
-  /* *INDENT-OFF* */
-  if (filters) {
-    num_filters = filters->len;
-    va_filters = (num_filters > 0) ? (VABufferID *) filters->data : NULL;
+  n = self->num_pyramid_stages;
+  for (i = 0; i < n; i++) {
+    pools[i] = g_steal_pointer (&self->pyramid_stages[i].pool);
+    self->pyramid_stages[i].width = 0;
+    self->pyramid_stages[i].height = 0;
+    self->pyramid_stages[i].format = GST_VIDEO_FORMAT_UNKNOWN;
   }
-  params = (VAProcPipelineParameterBuffer) {
-    .surface = src->surface,
-    .surface_region = &src->rect,
-    .surface_color_standard = self->input_color_standard,
-    .output_region = &dst->rect,
-    .output_background_color = self->background_color,
-    .output_color_standard = self->output_color_standard,
-    .filters = va_filters,
-    .num_filters = num_filters,
-    .forward_references = src->forward_references,
-    .num_forward_references = src->num_forward_references,
-    .backward_references = src->backward_references,
-    .num_backward_references = src->num_backward_references,
-    .rotation_state = self->rotation,
-    .mirror_state = self->mirror,
-    .input_surface_flag = src->flags,
-    .output_surface_flag = dst->flags,
-    .input_color_properties = self->input_color_properties,
-    .output_color_properties = self->output_color_properties,
-    .filter_flags = self->scale_method | self->interpolation_method,
-    /* output to SDR */
-    .output_hdr_metadata = NULL,
-  };
-  /* *INDENT-ON* */
-
+  self->num_pyramid_stages = 0;
   GST_OBJECT_UNLOCK (self);
 
-  dpy = gst_va_display_get_va_dpy (self->display);
+  for (i = 0; i < n; i++) {
+    if (pools[i]) {
+      gst_buffer_pool_set_active (pools[i], FALSE);
+      gst_object_unref (pools[i]);
+    }
+  }
+}
+
+static gboolean
+_has_surface_format_unlocked (GstVaFilter * self, GstVideoFormat format)
+{
+  guint i;
+
+  if (!self->surface_formats || format == GST_VIDEO_FORMAT_UNKNOWN)
+    return FALSE;
+
+  for (i = 0; i < self->surface_formats->len; i++) {
+    if (g_array_index (self->surface_formats, GstVideoFormat, i) == format)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static gboolean
+_is_compatible_pyramid_format (GstVideoFormat src_fmt, GstVideoFormat cand_fmt)
+{
+  const GstVideoFormatInfo *fa = gst_video_format_get_info (src_fmt);
+  const GstVideoFormatInfo *fb = gst_video_format_get_info (cand_fmt);
+
+  if (!fa || !fb)
+    return FALSE;
+
+  /* Preserve alpha channel and bit depth. */
+  if (GST_VIDEO_FORMAT_INFO_HAS_ALPHA (fa)
+      && !GST_VIDEO_FORMAT_INFO_HAS_ALPHA (fb))
+    return FALSE;
+  if (GST_VIDEO_FORMAT_INFO_DEPTH (fb, 0) < GST_VIDEO_FORMAT_INFO_DEPTH (fa, 0))
+    return FALSE;
+
+  if (GST_VIDEO_FORMAT_INFO_IS_RGB (fa))
+    return GST_VIDEO_FORMAT_INFO_IS_RGB (fb);
+
+  if (GST_VIDEO_FORMAT_INFO_IS_YUV (fa)) {
+    /* Never drop chroma (GRAY) or subsample chroma more aggressively than src. */
+    if (!GST_VIDEO_FORMAT_INFO_IS_YUV (fb)
+        || GST_VIDEO_FORMAT_INFO_IS_GRAY (fb))
+      return FALSE;
+    if (fa->n_components < 3 || fb->n_components < 3)
+      return FALSE;
+    return (fb->w_sub[1] <= fa->w_sub[1] && fb->h_sub[1] <= fa->h_sub[1]);
+  }
+
+  if (GST_VIDEO_FORMAT_INFO_IS_GRAY (fa))
+    return GST_VIDEO_FORMAT_INFO_IS_GRAY (fb)
+        || GST_VIDEO_FORMAT_INFO_IS_YUV (fb);
+
+  return FALSE;
+}
+
+static GstVideoFormat
+_pick_pyramid_format_unlocked (GstVaFilter * self)
+{
+  guint i;
+
+  if (_has_surface_format_unlocked (self, self->in_format))
+    return self->in_format;
+
+  if (_has_surface_format_unlocked (self, self->out_format)
+      && _is_compatible_pyramid_format (self->in_format, self->out_format))
+    return self->out_format;
+
+  if (self->surface_formats && self->in_format != GST_VIDEO_FORMAT_UNKNOWN) {
+    for (i = 0; i < self->surface_formats->len; i++) {
+      GstVideoFormat fmt =
+          g_array_index (self->surface_formats, GstVideoFormat, i);
+      if (_is_compatible_pyramid_format (self->in_format, fmt))
+        return fmt;
+    }
+  }
+
+  return GST_VIDEO_FORMAT_UNKNOWN;
+}
+
+static guint
+_align_pyramid_dim (guint val, guint align, guint min_dim, guint max_dim)
+{
+  guint d;
+
+  if (align > 1) {
+    d = ((val + align / 2) / align) * align;
+    if (d < align)
+      d = align;
+  } else {
+    d = val;
+  }
+
+  if (min_dim > 0 && d < min_dim)
+    d = ((min_dim + align - 1) / align) * align;
+  if (max_dim > 0 && d > max_dim)
+    d = (max_dim / align) * align;
+
+  return d;
+}
+
+static void
+_compute_axis_stages (guint src_dim, guint out_dim, guint steps,
+    guint n_stages, guint align, guint min_dim, guint max_dim,
+    guint * stage_dims)
+{
+  gboolean src_aligned = (src_dim % align == 0)
+      && (src_dim >= min_dim) && (src_dim <= max_dim);
+  gboolean out_aligned = (out_dim % align == 0)
+      && (out_dim >= min_dim) && (out_dim <= max_dim);
+  guint i;
+
+  if (out_dim >= src_dim) {
+    guint hold = src_aligned ? src_dim
+        : _align_pyramid_dim (src_dim, align, min_dim, max_dim);
+    for (i = 0; i < n_stages; i++)
+      stage_dims[i] = hold;
+    return;
+  }
+
+  if (steps <= 1) {
+    /* Axis downscales by <= threshold: scale it once (on pass 0 if aligned,
+     * keeping intermediates smaller and subsequent passes 1:1 identity on
+     * this axis; otherwise hold src_dim and scale on the final pass). */
+    guint hold = out_aligned ? out_dim
+        : (src_aligned ? src_dim
+        : _align_pyramid_dim (src_dim, align, min_dim, max_dim));
+    for (i = 0; i < n_stages; i++)
+      stage_dims[i] = hold;
+    return;
+  }
+
+  {
+    guint lo = MAX (min_dim, out_dim);
+    guint hi = MIN (max_dim, src_dim);
+    gdouble ratio = (gdouble) out_dim / (gdouble) src_dim;
+    guint active_stages = MIN (steps - 1, n_stages);
+
+    for (i = 0; i < active_stages; i++) {
+      guint raw = (guint) llround ((gdouble) src_dim
+          * pow (ratio, (gdouble) (i + 1) / (gdouble) steps));
+      stage_dims[i] = _align_pyramid_dim (raw, align, lo, hi);
+    }
+
+    for (i = active_stages; i < n_stages; i++) {
+      stage_dims[i] = out_aligned ? out_dim : stage_dims[active_stages - 1];
+    }
+  }
+}
+
+static guint
+_plan_pyramid_stages (guint src_w, guint src_h, guint eff_out_w,
+    guint eff_out_h, GstVideoFormat format, guint min_w, guint max_w,
+    guint min_h, guint max_h, guint * out_w, guint * out_h)
+{
+  const GstVideoFormatInfo *finfo;
+  guint align_w = 1, align_h = 1;
+  gdouble rx, ry;
+  guint steps_x, steps_y, n_passes, n_stages, i, kept;
+  guint raw_w[GST_VA_FILTER_MAX_PYRAMID_STAGES];
+  guint raw_h[GST_VA_FILTER_MAX_PYRAMID_STAGES];
+  guint prev_w, prev_h;
+
+  if (src_w == 0 || src_h == 0 || eff_out_w == 0 || eff_out_h == 0
+      || src_w < min_w || src_h < min_h)
+    return 0;
+
+  rx = (gdouble) src_w / (gdouble) eff_out_w;
+  ry = (gdouble) src_h / (gdouble) eff_out_h;
+
+  steps_x = (rx > GST_VA_FILTER_PYRAMID_THRESHOLD)
+      ? (guint) ceil (log2 (rx)) : 1;
+  steps_y = (ry > GST_VA_FILTER_PYRAMID_THRESHOLD)
+      ? (guint) ceil (log2 (ry)) : 1;
+
+  n_passes = MAX (steps_x, steps_y);
+  if (n_passes <= 1)
+    return 0;
+
+  if (n_passes > GST_VA_FILTER_MAX_PYRAMID_STAGES + 1)
+    n_passes = GST_VA_FILTER_MAX_PYRAMID_STAGES + 1;
+  if (steps_x > n_passes)
+    steps_x = n_passes;
+  if (steps_y > n_passes)
+    steps_y = n_passes;
+  n_stages = n_passes - 1;
+
+  finfo = gst_video_format_get_info (format);
+  if (finfo && finfo->n_components > 1) {
+    align_w = 1U << finfo->w_sub[1];
+    align_h = 1U << finfo->h_sub[1];
+  }
+
+  _compute_axis_stages (src_w, eff_out_w, steps_x, n_stages, align_w,
+      min_w, max_w, raw_w);
+  _compute_axis_stages (src_h, eff_out_h, steps_y, n_stages, align_h,
+      min_h, max_h, raw_h);
+
+  /* Deduplicate collapsed stages and verify bounds. */
+  kept = 0;
+  prev_w = src_w;
+  prev_h = src_h;
+  for (i = 0; i < n_stages; i++) {
+    guint w = raw_w[i];
+    guint h = raw_h[i];
+
+    if (w < min_w || w > max_w || h < min_h || h > max_h)
+      continue;
+    if ((w == prev_w && h == prev_h) || (w == eff_out_w && h == eff_out_h))
+      continue;
+
+    out_w[kept] = w;
+    out_h[kept] = h;
+    prev_w = w;
+    prev_h = h;
+    kept++;
+  }
+
+  return kept;
+}
+
+static gboolean
+_ensure_pyramid_pools (GstVaFilter * self, const guint * widths,
+    const guint * heights, guint n_stages, GstVideoFormat format)
+{
+  GstVaPyramidStage new_stages[GST_VA_FILTER_MAX_PYRAMID_STAGES] = { {0,}, };
+  GArray *surface_formats;
+  guint i;
+  gboolean match = TRUE;
+  const guint usage_hint = VA_SURFACE_ATTRIB_USAGE_HINT_VPP_READ
+      | VA_SURFACE_ATTRIB_USAGE_HINT_VPP_WRITE;
+
+  GST_OBJECT_LOCK (self);
+  if (self->num_pyramid_stages != n_stages) {
+    match = FALSE;
+  } else {
+    for (i = 0; i < n_stages; i++) {
+      if (self->pyramid_stages[i].width != widths[i]
+          || self->pyramid_stages[i].height != heights[i]
+          || self->pyramid_stages[i].format != format
+          || !self->pyramid_stages[i].pool) {
+        match = FALSE;
+        break;
+      }
+    }
+  }
+  GST_OBJECT_UNLOCK (self);
+
+  if (match)
+    return TRUE;
+
+  _clear_pyramid_stages (self);
+
+  for (i = 0; i < n_stages; i++) {
+    GstAllocator *allocator;
+    GstAllocationParams params = { 0, };
+    GstBufferPool *pool;
+    GstCaps *caps;
+
+    caps = gst_caps_new_simple ("video/x-raw",
+        "format", G_TYPE_STRING, gst_video_format_to_string (format),
+        "width", G_TYPE_INT, (gint) widths[i],
+        "height", G_TYPE_INT, (gint) heights[i], NULL);
+    gst_caps_set_features_simple (caps,
+        gst_caps_features_new_single_static_str (GST_CAPS_FEATURE_MEMORY_VA));
+
+    surface_formats = gst_va_filter_get_surface_formats (self);
+    allocator = gst_va_allocator_new (self->display, surface_formats);
+    if (!allocator) {
+      g_clear_pointer (&surface_formats, g_array_unref);
+      gst_caps_unref (caps);
+      goto fail;
+    }
+
+    pool = gst_va_pool_new_with_config (caps, 1, 1, usage_hint,
+        GST_VA_FEATURE_AUTO, allocator, &params);
+    gst_caps_unref (caps);
+    gst_object_unref (allocator);
+    if (!pool)
+      goto fail;
+
+    if (!gst_buffer_pool_set_active (pool, TRUE)) {
+      gst_object_unref (pool);
+      goto fail;
+    }
+
+    new_stages[i].width = widths[i];
+    new_stages[i].height = heights[i];
+    new_stages[i].format = format;
+    new_stages[i].pool = pool;
+  }
+
+  GST_OBJECT_LOCK (self);
+  for (i = 0; i < n_stages; i++)
+    self->pyramid_stages[i] = new_stages[i];
+  self->num_pyramid_stages = n_stages;
+  GST_OBJECT_UNLOCK (self);
+
+  GST_DEBUG_OBJECT (self,
+      "Configured %u-pass HQ downscale pyramid (%u intermediate VAMemory "
+      "stage(s), format %s, first stage %ux%u)", n_stages + 1, n_stages,
+      gst_video_format_to_string (format), widths[0], heights[0]);
+
+  return TRUE;
+
+fail:
+  GST_WARNING_OBJECT (self,
+      "Failed to allocate intermediate VAMemory pool for multi-pass HQ "
+      "downscaling; falling back to single-pass");
+  for (i = 0; i < n_stages; i++) {
+    if (new_stages[i].pool) {
+      gst_buffer_pool_set_active (new_stages[i].pool, FALSE);
+      gst_object_unref (new_stages[i].pool);
+    }
+  }
+  return FALSE;
+}
+
+static gboolean
+_submit_pipeline_pass (GstVaFilter * self, VADisplay dpy,
+    VASurfaceID dst_surface, const VAProcPipelineParameterBuffer * params)
+{
+  VABufferID buffer = VA_INVALID_ID;
+  VAStatus status;
+  gboolean ret = FALSE;
+
   status = vaCreateBuffer (dpy, self->context,
-      VAProcPipelineParameterBufferType, sizeof (params), 1, &params, buffer);
+      VAProcPipelineParameterBufferType, sizeof (*params), 1,
+      (gpointer) params, &buffer);
   if (status != VA_STATUS_SUCCESS) {
     GST_ERROR_OBJECT (self, "vaCreateBuffer: %s", vaErrorStr (status));
     return FALSE;
   }
 
   GST_TRACE_OBJECT (self, "Created VABufferID %#x with %u filters: "
-      "src %#x / dst %#x", *buffer, num_filters, src->surface, dst->surface);
+      "src %#x / dst %#x", buffer, params->num_filters, params->surface,
+      dst_surface);
 
-  return TRUE;
-}
-
-gboolean
-gst_va_filter_process (GstVaFilter * self, GstVaSample * src, GstVaSample * dst)
-{
-  GArray *filters = NULL;
-  VABufferID buffer;
-  VADisplay dpy;
-  VAProcPipelineCaps pipeline_caps = { 0, };
-  VAStatus status;
-  gboolean ret = FALSE;
-
-  g_return_val_if_fail (GST_IS_VA_FILTER (self), FALSE);
-  g_return_val_if_fail (src, FALSE);
-  g_return_val_if_fail (dst, FALSE);
-
-  if (!gst_va_filter_is_open (self))
-    return FALSE;
-
-  if (!(_fill_va_sample (self, src, GST_PAD_SINK)
-          && _fill_va_sample (self, dst, GST_PAD_SRC)))
-    return FALSE;
-
-  GST_OBJECT_LOCK (self);
-  if (self->filters)
-    filters = g_array_ref (self->filters);
-  GST_OBJECT_UNLOCK (self);
-
-  if (!_query_pipeline_caps (self, filters, &pipeline_caps))
-    return FALSE;
-
-  if (!_create_pipeline_buffer (self, src, dst, filters, &buffer))
-    return FALSE;
-
-  if (filters)
-    g_array_unref (filters);
-
-  dpy = gst_va_display_get_va_dpy (self->display);
-
-  status = vaBeginPicture (dpy, self->context, dst->surface);
+  status = vaBeginPicture (dpy, self->context, dst_surface);
   if (status != VA_STATUS_SUCCESS) {
     GST_ERROR_OBJECT (self, "vaBeginPicture: %s", vaErrorStr (status));
-    return FALSE;
+    goto bail;
   }
 
   status = vaRenderPicture (dpy, self->context, &buffer, 1);
@@ -1781,6 +2095,248 @@ fail_end_pic:
       GST_ERROR_OBJECT (self, "vaEndPicture: %s", vaErrorStr (status));
     goto bail;
   }
+}
+
+gboolean
+gst_va_filter_process (GstVaFilter * self, GstVaSample * src, GstVaSample * dst)
+{
+  GArray *filters = NULL;
+  VADisplay dpy;
+  VAProcPipelineCaps pipeline_caps = { 0, };
+  VAProcPipelineParameterBuffer params;
+  VABufferID *va_filters = NULL;
+  guint32 num_filters = 0;
+  guint32 scale_method, interpolation_method, filter_flags;
+  guint rotation, mirror;
+  guint32 background_color;
+  VAProcColorStandardType in_color_std, out_color_std;
+  VAProcColorProperties in_color_props, out_color_props;
+  GstVideoFormat mid_format = GST_VIDEO_FORMAT_UNKNOWN;
+  guint min_w, max_w, min_h, max_h;
+  guint stage_w[GST_VA_FILTER_MAX_PYRAMID_STAGES];
+  guint stage_h[GST_VA_FILTER_MAX_PYRAMID_STAGES];
+  guint n_stages = 0;
+  gboolean has_pyramid = FALSE;
+  gboolean is_interlaced;
+  gboolean ret = FALSE;
+
+  g_return_val_if_fail (GST_IS_VA_FILTER (self), FALSE);
+  g_return_val_if_fail (src, FALSE);
+  g_return_val_if_fail (dst, FALSE);
+
+  if (!gst_va_filter_is_open (self))
+    return FALSE;
+
+  if (!(_fill_va_sample (self, src, GST_PAD_SINK)
+          && _fill_va_sample (self, dst, GST_PAD_SRC)))
+    return FALSE;
+
+  GST_OBJECT_LOCK (self);
+  if (self->filters)
+    filters = g_array_ref (self->filters);
+  scale_method = self->scale_method;
+  interpolation_method = self->interpolation_method;
+  rotation = self->rotation;
+  mirror = self->mirror;
+  background_color = self->background_color;
+  in_color_std = self->input_color_standard;
+  in_color_props = self->input_color_properties;
+  out_color_std = self->output_color_standard;
+  out_color_props = self->output_color_properties;
+  min_w = (guint) MAX (self->min_width, 1);
+  max_w = (guint) MAX (self->max_width, 1);
+  min_h = (guint) MAX (self->min_height, 1);
+  max_h = (guint) MAX (self->max_height, 1);
+  has_pyramid = (self->num_pyramid_stages > 0);
+  if (scale_method == VA_FILTER_SCALING_HQ
+      && interpolation_method != VA_FILTER_INTERPOLATION_NEAREST_NEIGHBOR
+      && interpolation_method != VA_FILTER_INTERPOLATION_BILINEAR) {
+    mid_format = _pick_pyramid_format_unlocked (self);
+  }
+  GST_OBJECT_UNLOCK (self);
+
+  if (!_query_pipeline_caps (self, filters, &pipeline_caps)) {
+    g_clear_pointer (&filters, g_array_unref);
+    return FALSE;
+  }
+
+  if (filters) {
+    num_filters = filters->len;
+    va_filters = (num_filters > 0) ? (VABufferID *) filters->data : NULL;
+  }
+
+  filter_flags = scale_method | interpolation_method;
+  dpy = gst_va_display_get_va_dpy (self->display);
+
+  is_interlaced =
+      (src->flags & (VA_TOP_FIELD | VA_BOTTOM_FIELD | VA_TOP_FIELD_FIRST
+          | VA_BOTTOM_FIELD_FIRST)) != 0
+      || (dst->flags & (VA_TOP_FIELD | VA_BOTTOM_FIELD | VA_TOP_FIELD_FIRST
+          | VA_BOTTOM_FIELD_FIRST)) != 0
+      || src->num_forward_references > 0 || src->num_backward_references > 0;
+
+  if (mid_format != GST_VIDEO_FORMAT_UNKNOWN && !is_interlaced) {
+    gboolean is_transposed =
+        (rotation == VA_ROTATION_90 || rotation == VA_ROTATION_270);
+    guint eff_out_w = is_transposed ? dst->rect.height : dst->rect.width;
+    guint eff_out_h = is_transposed ? dst->rect.width : dst->rect.height;
+
+    n_stages = _plan_pyramid_stages (src->rect.width, src->rect.height,
+        eff_out_w, eff_out_h, mid_format, min_w, max_w, min_h, max_h,
+        stage_w, stage_h);
+  }
+
+  if (n_stages > 0
+      && _ensure_pyramid_pools (self, stage_w, stage_h, n_stages, mid_format)) {
+    GstBuffer *stage_bufs[GST_VA_FILTER_MAX_PYRAMID_STAGES] = { NULL, };
+    VASurfaceID stage_surfs[GST_VA_FILTER_MAX_PYRAMID_STAGES];
+    GstBufferPool *stage_pools[GST_VA_FILTER_MAX_PYRAMID_STAGES] = { NULL, };
+    gboolean acquired_all = TRUE;
+    guint i;
+
+    GST_OBJECT_LOCK (self);
+    if (self->num_pyramid_stages == n_stages) {
+      for (i = 0; i < n_stages; i++)
+        stage_pools[i] = gst_object_ref (self->pyramid_stages[i].pool);
+    } else {
+      acquired_all = FALSE;
+    }
+    GST_OBJECT_UNLOCK (self);
+
+    if (acquired_all) {
+      for (i = 0; i < n_stages; i++) {
+        if (gst_buffer_pool_acquire_buffer (stage_pools[i], &stage_bufs[i],
+                NULL) != GST_FLOW_OK || !stage_bufs[i]) {
+          acquired_all = FALSE;
+          break;
+        }
+        stage_surfs[i] = _get_surface_from_buffer (self, stage_bufs[i]);
+        if (stage_surfs[i] == VA_INVALID_ID) {
+          acquired_all = FALSE;
+          break;
+        }
+      }
+    }
+
+    if (acquired_all) {
+      VASurfaceID cur_surf = src->surface;
+      VARectangle cur_rect = src->rect;
+
+      ret = TRUE;
+      for (i = 0; i < n_stages; i++) {
+        VARectangle mid_rect = {
+          .x = 0,
+          .y = 0,
+          .width = stage_w[i],
+          .height = stage_h[i],
+        };
+
+        /* *INDENT-OFF* */
+        params = (VAProcPipelineParameterBuffer) {
+          .surface = cur_surf,
+          .surface_region = &cur_rect,
+          .surface_color_standard = in_color_std,
+          .output_region = &mid_rect,
+          .output_background_color = 0xff000000,
+          .output_color_standard = in_color_std,
+          .filters = NULL,
+          .num_filters = 0,
+          .rotation_state = VA_ROTATION_NONE,
+          .mirror_state = VA_MIRROR_NONE,
+          .input_surface_flag = 0,
+          .output_surface_flag = 0,
+          .input_color_properties = in_color_props,
+          .output_color_properties = in_color_props,
+          .filter_flags = filter_flags,
+          .output_hdr_metadata = NULL,
+        };
+        /* *INDENT-ON* */
+
+        if (!_submit_pipeline_pass (self, dpy, stage_surfs[i], &params)) {
+          ret = FALSE;
+          break;
+        }
+
+        cur_surf = stage_surfs[i];
+        cur_rect = mid_rect;
+      }
+
+      if (ret) {
+        /* Final pass: apply rotation, mirroring, borders, CSC, and filters. */
+        /* *INDENT-OFF* */
+        params = (VAProcPipelineParameterBuffer) {
+          .surface = cur_surf,
+          .surface_region = &cur_rect,
+          .surface_color_standard = in_color_std,
+          .output_region = &dst->rect,
+          .output_background_color = background_color,
+          .output_color_standard = out_color_std,
+          .filters = va_filters,
+          .num_filters = num_filters,
+          .rotation_state = rotation,
+          .mirror_state = mirror,
+          .input_surface_flag = 0,
+          .output_surface_flag = dst->flags,
+          .input_color_properties = in_color_props,
+          .output_color_properties = out_color_props,
+          .filter_flags = filter_flags,
+          .output_hdr_metadata = NULL,
+        };
+        /* *INDENT-ON* */
+
+        ret = _submit_pipeline_pass (self, dpy, dst->surface, &params);
+      }
+
+      for (i = 0; i < n_stages; i++) {
+        gst_clear_buffer (&stage_bufs[i]);
+        gst_clear_object (&stage_pools[i]);
+      }
+      g_clear_pointer (&filters, g_array_unref);
+      return ret;
+    }
+
+    for (i = 0; i < n_stages; i++) {
+      gst_clear_buffer (&stage_bufs[i]);
+      gst_clear_object (&stage_pools[i]);
+    }
+    GST_WARNING_OBJECT (self,
+        "Failed to acquire intermediate VAMemory buffer; falling back to "
+        "single-pass");
+  } else if (n_stages == 0 && has_pyramid) {
+    /* Release cached intermediate pools when multi-pass is no longer active. */
+    _clear_pyramid_stages (self);
+  }
+
+  /* Single-pass path */
+  /* *INDENT-OFF* */
+  params = (VAProcPipelineParameterBuffer) {
+    .surface = src->surface,
+    .surface_region = &src->rect,
+    .surface_color_standard = in_color_std,
+    .output_region = &dst->rect,
+    .output_background_color = background_color,
+    .output_color_standard = out_color_std,
+    .filters = va_filters,
+    .num_filters = num_filters,
+    .forward_references = src->forward_references,
+    .num_forward_references = src->num_forward_references,
+    .backward_references = src->backward_references,
+    .num_backward_references = src->num_backward_references,
+    .rotation_state = rotation,
+    .mirror_state = mirror,
+    .input_surface_flag = src->flags,
+    .output_surface_flag = dst->flags,
+    .input_color_properties = in_color_props,
+    .output_color_properties = out_color_props,
+    .filter_flags = filter_flags,
+    /* output to SDR */
+    .output_hdr_metadata = NULL,
+  };
+  /* *INDENT-ON* */
+
+  ret = _submit_pipeline_pass (self, dpy, dst->surface, &params);
+  g_clear_pointer (&filters, g_array_unref);
+  return ret;
 }
 
 gboolean
