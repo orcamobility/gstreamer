@@ -48,7 +48,49 @@ static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE ("src",
         (GST_CAPS_FEATURE_MEMORY_CUDA_MEMORY, GST_CUDA_CONVERT_FORMATS))
     );
 
+typedef enum
+{
+  GST_CUDA_SCALE_METHOD_NEAREST,
+  GST_CUDA_SCALE_METHOD_BILINEAR,
+  GST_CUDA_SCALE_METHOD_LANCZOS,
+} GstCudaScaleMethod;
+
+#define GST_TYPE_CUDA_SCALE_METHOD (gst_cuda_scale_method_get_type ())
+static GType
+gst_cuda_scale_method_get_type (void)
+{
+  static gsize type = 0;
+  static const GEnumValue methods[] = {
+    {GST_CUDA_SCALE_METHOD_NEAREST, "Nearest Neighbour", "nearest-neighbour"},
+    {GST_CUDA_SCALE_METHOD_BILINEAR, "Bilinear", "bilinear"},
+    {GST_CUDA_SCALE_METHOD_LANCZOS, "Lanczos (3-lobe)", "lanczos"},
+    {0, NULL, NULL}
+  };
+
+  if (g_once_init_enter (&type)) {
+    GType gtype = g_enum_register_static ("GstCudaScaleMethod", methods);
+    g_once_init_leave (&type, gtype);
+  }
+
+  return type;
+}
+
+static GstVideoResamplerMethod
+gst_cuda_scale_method_to_resampler (GstCudaScaleMethod method)
+{
+  switch (method) {
+    case GST_CUDA_SCALE_METHOD_NEAREST:
+      return GST_VIDEO_RESAMPLER_METHOD_NEAREST;
+    case GST_CUDA_SCALE_METHOD_LANCZOS:
+      return GST_VIDEO_RESAMPLER_METHOD_LANCZOS;
+    case GST_CUDA_SCALE_METHOD_BILINEAR:
+    default:
+      return GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+  }
+}
+
 #define DEFAULT_ADD_BORDERS TRUE
+#define DEFAULT_SCALE_METHOD GST_CUDA_SCALE_METHOD_BILINEAR
 
 struct _GstCudaBaseConvert
 {
@@ -60,6 +102,8 @@ struct _GstCudaBaseConvert
   gint borders_h;
   gint borders_w;
   gboolean add_borders;
+  GstCudaScaleMethod scale_method;
+  GstCudaScaleMethod active_scale_method;
   gboolean downstream_supports_crop_meta;
   gboolean same_caps;
   GstVideoRectangle in_rect;
@@ -145,12 +189,15 @@ gst_cuda_base_convert_class_init (GstCudaBaseConvertClass * klass)
   btrans_class->set_info = GST_DEBUG_FUNCPTR (gst_cuda_base_convert_set_info);
 
   gst_type_mark_as_plugin_api (GST_TYPE_CUDA_BASE_CONVERT, 0);
+  gst_type_mark_as_plugin_api (GST_TYPE_CUDA_SCALE_METHOD, 0);
 }
 
 static void
 gst_cuda_base_convert_init (GstCudaBaseConvert * self)
 {
   self->add_borders = DEFAULT_ADD_BORDERS;
+  self->scale_method = DEFAULT_SCALE_METHOD;
+  self->active_scale_method = DEFAULT_SCALE_METHOD;
   g_mutex_init (&self->lock);
 }
 
@@ -1349,26 +1396,61 @@ needs_color_convert (const GstVideoInfo * in_info,
   return FALSE;
 }
 
+static GstCudaConverter *
+gst_cuda_base_convert_create_converter (GstCudaBaseConvert * self,
+    const GstVideoInfo * in_info, const GstVideoInfo * out_info,
+    GstVideoOrientationMethod active_method,
+    GstCudaScaleMethod * out_scale_method)
+{
+  GstCudaBaseTransform *btrans = GST_CUDA_BASE_TRANSFORM (self);
+  GstCudaScaleMethod scale_method;
+  GstStructure *config;
+  GstCudaConverter *converter;
+
+  g_mutex_lock (&self->lock);
+  scale_method = self->scale_method;
+  g_mutex_unlock (&self->lock);
+
+  config = gst_structure_new ("converter-config",
+      GST_VIDEO_CONVERTER_OPT_RESAMPLER_METHOD, GST_TYPE_VIDEO_RESAMPLER_METHOD,
+      gst_cuda_scale_method_to_resampler (scale_method), NULL);
+
+  converter = gst_cuda_converter_new (btrans->context, in_info, out_info,
+      config);
+  if (!converter) {
+    GST_ERROR_OBJECT (self, "Couldn't create converter");
+    return NULL;
+  }
+
+  g_object_set (converter, "dest-x", self->borders_w / 2,
+      "dest-y", self->borders_h / 2,
+      "dest-width", out_info->width - self->borders_w,
+      "dest-height", out_info->height - self->borders_h,
+      "fill-border", TRUE, "video-direction", active_method, NULL);
+
+  *out_scale_method = scale_method;
+  return converter;
+}
+
 static gboolean
 gst_cuda_base_convert_ensure_converter (GstCudaBaseConvert * self)
 {
   GstCudaBaseTransform *btrans = GST_CUDA_BASE_TRANSFORM (self);
+  GstCudaScaleMethod scale_method;
+  GstCudaConverter *converter;
 
   if (self->converter)
     return TRUE;
 
-  self->converter = gst_cuda_converter_new (btrans->context,
-      &btrans->in_info, &btrans->out_info, NULL);
-  if (!self->converter) {
-    GST_ERROR_OBJECT (self, "Couldn't create converter");
+  converter = gst_cuda_base_convert_create_converter (self,
+      &btrans->in_info, &btrans->out_info, self->active_method, &scale_method);
+  if (!converter)
     return FALSE;
-  }
 
-  g_object_set (self->converter, "dest-x", self->borders_w / 2,
-      "dest-y", self->borders_h / 2,
-      "dest-width", btrans->out_info.width - self->borders_w,
-      "dest-height", btrans->out_info.height - self->borders_h,
-      "fill-border", TRUE, "video-direction", self->active_method, NULL);
+  g_mutex_lock (&self->lock);
+  self->converter = converter;
+  self->active_scale_method = scale_method;
+  g_mutex_unlock (&self->lock);
 
   return TRUE;
 }
@@ -1384,11 +1466,13 @@ gst_cuda_base_convert_set_info (GstCudaBaseTransform * btrans,
   gint in_width, in_height, in_par_n, in_par_d;
   GstVideoOrientationMethod active_method;
 
-  gst_clear_object (&self->converter);
+  GstCudaConverter *old_converter;
 
   g_mutex_lock (&self->lock);
+  old_converter = g_steal_pointer (&self->converter);
   active_method = self->active_method = self->selected_method;
   g_mutex_unlock (&self->lock);
+  gst_clear_object (&old_converter);
 
   if (active_method != GST_VIDEO_ORIENTATION_IDENTITY)
     need_flip = TRUE;
@@ -1468,18 +1552,16 @@ gst_cuda_base_convert_set_info (GstCudaBaseTransform * btrans,
   }
 
   if (!self->same_caps) {
-    self->converter =
-        gst_cuda_converter_new (btrans->context, in_info, out_info, NULL);
-    if (!self->converter) {
-      GST_ERROR_OBJECT (self, "Couldn't create converter");
+    GstCudaScaleMethod scale_method;
+    GstCudaConverter *converter = gst_cuda_base_convert_create_converter (self,
+        in_info, out_info, active_method, &scale_method);
+    if (!converter)
       return FALSE;
-    }
 
-    g_object_set (self->converter, "dest-x", self->borders_w / 2,
-        "dest-y", self->borders_h / 2,
-        "dest-width", out_info->width - self->borders_w,
-        "dest-height", out_info->height - self->borders_h,
-        "fill-border", TRUE, "video-direction", active_method, NULL);
+    g_mutex_lock (&self->lock);
+    self->converter = converter;
+    self->active_scale_method = scale_method;
+    g_mutex_unlock (&self->lock);
   }
 
   GST_DEBUG_OBJECT (self, "%s from=%dx%d (par=%d/%d dar=%d/%d), size %"
@@ -1538,6 +1620,23 @@ gst_cuda_base_convert_transform (GstBaseTransform * trans,
 
   if (!gst_cuda_base_convert_ensure_converter (self))
     return GST_FLOW_ERROR;
+
+  {
+    GstCudaScaleMethod scale_method;
+    gboolean update_method = FALSE;
+
+    g_mutex_lock (&self->lock);
+    if (self->scale_method != self->active_scale_method) {
+      scale_method = self->active_scale_method = self->scale_method;
+      update_method = TRUE;
+    }
+    g_mutex_unlock (&self->lock);
+
+    if (update_method) {
+      g_object_set (self->converter, "resampler-method",
+          gst_cuda_scale_method_to_resampler (scale_method), NULL);
+    }
+  }
 
   g_object_set (self->converter, "src-x", in_rect.x, "src-y", in_rect.y,
       "src-width", in_rect.w, "src-height", in_rect.h, NULL);
@@ -1672,6 +1771,31 @@ gst_cuda_base_convert_set_add_border (GstCudaBaseConvert * self,
 }
 
 static void
+gst_cuda_base_convert_set_scale_method (GstCudaBaseConvert * self,
+    GstCudaScaleMethod method)
+{
+  g_mutex_lock (&self->lock);
+  if (self->scale_method != method) {
+    GST_DEBUG_OBJECT (self, "Scale method %d -> %d", self->scale_method,
+        method);
+    self->scale_method = method;
+  }
+  g_mutex_unlock (&self->lock);
+}
+
+static GstCudaScaleMethod
+gst_cuda_base_convert_get_scale_method (GstCudaBaseConvert * self)
+{
+  GstCudaScaleMethod method;
+
+  g_mutex_lock (&self->lock);
+  method = self->scale_method;
+  g_mutex_unlock (&self->lock);
+
+  return method;
+}
+
+static void
 gst_cuda_base_convert_set_orientation (GstCudaBaseConvert * self,
     GstVideoOrientationMethod method, gboolean from_tag)
 {
@@ -1726,6 +1850,7 @@ enum
   PROP_CONVERT_SCALE_0,
   PROP_CONVERT_SCALE_ADD_BORDERS,
   PROP_CONVERT_SCALE_VIDEO_DIRECTION,
+  PROP_CONVERT_SCALE_METHOD,
 };
 
 struct _GstCudaConvertScale
@@ -1782,6 +1907,19 @@ gst_cuda_convert_scale_class_init (GstCudaConvertScaleClass * klass)
   g_object_class_override_property (gobject_class,
       PROP_CONVERT_SCALE_VIDEO_DIRECTION, "video-direction");
 
+  /**
+   * GstCudaConvertScale:method:
+   *
+   * Scaling method to use
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (gobject_class, PROP_CONVERT_SCALE_METHOD,
+      g_param_spec_enum ("method", "Method",
+          "Scaling method to use", GST_TYPE_CUDA_SCALE_METHOD,
+          DEFAULT_SCALE_METHOD, (GParamFlags) (GST_PARAM_MUTABLE_PLAYING |
+              G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
   gst_element_class_set_static_metadata (element_class,
       "CUDA colorspace converter and scaler",
       "Filter/Converter/Video/Scaler/Colorspace/Effect/Hardware",
@@ -1814,6 +1952,9 @@ gst_cuda_convert_scale_set_property (GObject * object, guint prop_id,
       gst_cuda_base_convert_set_orientation (base, g_value_get_enum (value),
           FALSE);
       break;
+    case PROP_CONVERT_SCALE_METHOD:
+      gst_cuda_base_convert_set_scale_method (base, g_value_get_enum (value));
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1832,6 +1973,9 @@ gst_cuda_convert_scale_get_property (GObject * object, guint prop_id,
       break;
     case PROP_CONVERT_SCALE_VIDEO_DIRECTION:
       g_value_set_enum (value, base->method);
+      break;
+    case PROP_CONVERT_SCALE_METHOD:
+      g_value_set_enum (value, gst_cuda_base_convert_get_scale_method (base));
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -2025,6 +2169,7 @@ enum
 {
   PROP_SCALE_0,
   PROP_SCALE_ADD_BORDERS,
+  PROP_SCALE_METHOD,
 };
 
 struct _GstCudaScale
@@ -2066,6 +2211,19 @@ gst_cuda_scale_class_init (GstCudaScaleClass * klass)
           DEFAULT_ADD_BORDERS, (GParamFlags) (GST_PARAM_MUTABLE_PLAYING |
               G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
+  /**
+   * GstCudaScale:method:
+   *
+   * Scaling method to use
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (gobject_class, PROP_SCALE_METHOD,
+      g_param_spec_enum ("method", "Method",
+          "Scaling method to use", GST_TYPE_CUDA_SCALE_METHOD,
+          DEFAULT_SCALE_METHOD, (GParamFlags) (GST_PARAM_MUTABLE_PLAYING |
+              G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
   gst_element_class_set_static_metadata (element_class,
       "CUDA video scaler",
       "Filter/Converter/Video/Scaler/Hardware",
@@ -2091,6 +2249,9 @@ gst_cuda_scale_set_property (GObject * object, guint prop_id,
     case PROP_SCALE_ADD_BORDERS:
       gst_cuda_base_convert_set_add_border (base, g_value_get_boolean (value));
       break;
+    case PROP_SCALE_METHOD:
+      gst_cuda_base_convert_set_scale_method (base, g_value_get_enum (value));
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -2107,6 +2268,8 @@ gst_cuda_scale_get_property (GObject * object, guint prop_id,
     case PROP_SCALE_ADD_BORDERS:
       g_value_set_boolean (value, base->add_borders);
       break;
+    case PROP_SCALE_METHOD:
+      g_value_set_enum (value, gst_cuda_base_convert_get_scale_method (base));
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);

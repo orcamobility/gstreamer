@@ -25,12 +25,16 @@
 #include <gst/cuda/gstcuda-private.h>
 #include "gstcudaloader-private.h"
 #include <gst/cuda/gstcudanvrtc-private.h>
+#include <algorithm>
+#include <math.h>
 #include <string.h>
 #include <mutex>
 #include <unordered_map>
 #include <string>
+#include <vector>
 #include "kernel/gstcudaconverter.cu"
 #include "kernel/gstcudaconverter-unpack.cu"
+#include "kernel/gstcudaconverter-lanczos.cu"
 
 /* *INDENT-OFF* */
 #ifdef NVCODEC_CUDA_PRECOMPILED
@@ -743,6 +747,48 @@ static const TextureFormat format_map[] = {
   MAKE_FORMAT_RGB (VUYA, UNSIGNED_INT8, SAMPLE_VUYA),
 };
 
+struct GstCudaLanczosAxis
+{
+  guint32 offsets;
+  guint32 weights;
+  guint32 taps;
+};
+
+struct GstCudaLanczosParameters
+{
+  guint32 direction;
+  GstCudaLanczosAxis horizontal[GST_VIDEO_MAX_COMPONENTS];
+  GstCudaLanczosAxis vertical[GST_VIDEO_MAX_COMPONENTS];
+};
+
+static_assert (GST_VIDEO_MAX_COMPONENTS == 4,
+    "GstCudaLanczosParameters layout assumes 4 planes");
+
+struct GstCudaLanczosParamKey
+{
+  GstVideoFormat format = GST_VIDEO_FORMAT_UNKNOWN;
+  GstVideoOrientationMethod direction = GST_VIDEO_ORIENTATION_IDENTITY;
+  GstVideoResamplerMethod chroma_method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+  guint n_planes = 0;
+  guint src_w[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint src_h[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint dst_w[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint dst_h[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+
+  bool operator== (const GstCudaLanczosParamKey & other) const
+  {
+    if (format != other.format || direction != other.direction ||
+        chroma_method != other.chroma_method || n_planes != other.n_planes)
+      return false;
+    for (guint i = 0; i < n_planes; i++) {
+      if (src_w[i] != other.src_w[i] || src_h[i] != other.src_h[i] ||
+          dst_w[i] != other.dst_w[i] || dst_h[i] != other.dst_h[i])
+        return false;
+    }
+    return true;
+  }
+};
+
 enum
 {
   PROP_0,
@@ -759,6 +805,8 @@ enum
   PROP_ALPHA,
   PROP_BLEND,
   PROP_SRC_ALPHA_MODE,
+  PROP_RESAMPLER_METHOD,
+  PROP_CHROMA_RESAMPLER_METHOD,
 };
 
 GType
@@ -817,6 +865,18 @@ struct _GstCudaConverterPrivate
   CUmodule unpack_module = nullptr;
   CUfunction unpack_func = nullptr;
 
+  CUmodule lanczos_module = nullptr;
+  CUfunction lanczos_func = nullptr;
+  CUfunction fill_border_func = nullptr;
+  CUdeviceptr lanczos_params_dev = 0;
+  gsize lanczos_params_cap = 0;
+  guint32 lanczos_params_size = 0;
+  GstCudaLanczosParamKey lanczos_key;
+  gboolean lanczos_key_valid = FALSE;
+  GstCudaMemory *lanczos_tmp_mem = nullptr;
+  GstCudaStream *last_lanczos_stream = nullptr;
+  gboolean last_lanczos_used_default_stream = FALSE;
+
   gboolean update_const_buf = FALSE;
   gint prev_src_width = 0;
   gint prev_src_height = 0;
@@ -835,6 +895,9 @@ struct _GstCudaConverterPrivate
   GstVideoOrientationMethod video_direction = GST_VIDEO_ORIENTATION_IDENTITY;
   gboolean fill_border = FALSE;
   CUfilter_mode filter_mode = CU_TR_FILTER_MODE_LINEAR;
+  GstVideoResamplerMethod resampler_method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+  GstVideoResamplerMethod chroma_resampler_method =
+      GST_VIDEO_RESAMPLER_METHOD_LINEAR;
   gdouble alpha = 1.0;
   gboolean blend = FALSE;
   GstCudaConverterAlphaMode src_alpha_mode =
@@ -907,6 +970,36 @@ gst_cuda_converter_class_init (GstCudaConverterClass * klass)
       g_param_spec_enum ("src-alpha-mode", "Source Alpha Mode",
           "Source alpha mode", GST_TYPE_CUDA_CONVERTER_ALPHA_MODE,
           GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED, param_flags));
+  /**
+   * GstCudaConverter:resampler-method:
+   *
+   * Resampler method to use for scaling. Supported methods are
+   * %GST_VIDEO_RESAMPLER_METHOD_NEAREST, %GST_VIDEO_RESAMPLER_METHOD_LINEAR,
+   * and %GST_VIDEO_RESAMPLER_METHOD_LANCZOS.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_RESAMPLER_METHOD,
+      g_param_spec_enum ("resampler-method", "Resampler Method",
+          "Resampler method to use for scaling",
+          GST_TYPE_VIDEO_RESAMPLER_METHOD, GST_VIDEO_RESAMPLER_METHOD_LINEAR,
+          param_flags));
+
+  /**
+   * GstCudaConverter:chroma-resampler-method:
+   *
+   * Resampler method to use for subsampled chroma planes when
+   * #GstCudaConverter:resampler-method is %GST_VIDEO_RESAMPLER_METHOD_LANCZOS.
+   * Supported methods are %GST_VIDEO_RESAMPLER_METHOD_LINEAR and
+   * %GST_VIDEO_RESAMPLER_METHOD_LANCZOS.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_CHROMA_RESAMPLER_METHOD,
+      g_param_spec_enum ("chroma-resampler-method", "Chroma Resampler Method",
+          "Resampler method to use for chroma scaling",
+          GST_TYPE_VIDEO_RESAMPLER_METHOD, GST_VIDEO_RESAMPLER_METHOD_LINEAR,
+          param_flags));
 
   GST_DEBUG_CATEGORY_INIT (gst_cuda_converter_debug,
       "cudaconverter", 0, "cudaconverter");
@@ -929,6 +1022,27 @@ gst_cuda_converter_dispose (GObject * object)
     if (stream)
       CuStreamSynchronize (stream);
 
+    if (priv->last_lanczos_stream) {
+      auto lstream = gst_cuda_stream_get_handle (priv->last_lanczos_stream);
+      if (lstream != stream)
+        CuStreamSynchronize (lstream);
+    } else if (priv->last_lanczos_used_default_stream) {
+      CuStreamSynchronize (nullptr);
+    }
+
+    if (priv->lanczos_params_dev) {
+      CuMemFree (priv->lanczos_params_dev);
+      priv->lanczos_params_dev = 0;
+      priv->lanczos_params_cap = 0;
+      priv->lanczos_params_size = 0;
+      priv->lanczos_key_valid = FALSE;
+    }
+
+    if (priv->lanczos_module) {
+      CuModuleUnload (priv->lanczos_module);
+      priv->lanczos_module = nullptr;
+    }
+
     if (priv->unpack_module) {
       CuModuleUnload (priv->unpack_module);
       priv->unpack_module = nullptr;
@@ -941,6 +1055,12 @@ gst_cuda_converter_dispose (GObject * object)
 
     gst_cuda_context_pop (nullptr);
   }
+
+  if (priv->lanczos_tmp_mem) {
+    gst_memory_unref ((GstMemory *) priv->lanczos_tmp_mem);
+    priv->lanczos_tmp_mem = nullptr;
+  }
+  gst_clear_cuda_stream (&priv->last_lanczos_stream);
 
   if (priv->fallback_mem) {
     gst_memory_unref ((GstMemory *) priv->fallback_mem);
@@ -1103,6 +1223,34 @@ gst_cuda_converter_set_property (GObject * object, guint prop_id,
       }
       break;
     }
+    case PROP_RESAMPLER_METHOD:
+    {
+      auto method = (GstVideoResamplerMethod) g_value_get_enum (value);
+      if (method != GST_VIDEO_RESAMPLER_METHOD_NEAREST &&
+          method != GST_VIDEO_RESAMPLER_METHOD_LINEAR &&
+          method != GST_VIDEO_RESAMPLER_METHOD_LANCZOS) {
+        GST_WARNING_OBJECT (self,
+            "Unsupported resampler method %d, falling back to linear", method);
+        method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+      }
+      priv->resampler_method = method;
+      priv->filter_mode = (method == GST_VIDEO_RESAMPLER_METHOD_NEAREST) ?
+          CU_TR_FILTER_MODE_POINT : CU_TR_FILTER_MODE_LINEAR;
+      break;
+    }
+    case PROP_CHROMA_RESAMPLER_METHOD:
+    {
+      auto method = (GstVideoResamplerMethod) g_value_get_enum (value);
+      if (method != GST_VIDEO_RESAMPLER_METHOD_LINEAR &&
+          method != GST_VIDEO_RESAMPLER_METHOD_LANCZOS) {
+        GST_WARNING_OBJECT (self,
+            "Unsupported chroma resampler method %d, falling back to linear",
+            method);
+        method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+      }
+      priv->chroma_resampler_method = method;
+      break;
+    }
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1157,6 +1305,12 @@ gst_cuda_converter_get_property (GObject * object, guint prop_id,
     case PROP_SRC_ALPHA_MODE:
       g_value_set_enum (value, priv->src_alpha_mode);
       break;
+    case PROP_RESAMPLER_METHOD:
+      g_value_set_enum (value, priv->resampler_method);
+      break;
+    case PROP_CHROMA_RESAMPLER_METHOD:
+      g_value_set_enum (value, priv->chroma_resampler_method);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1179,6 +1333,79 @@ get_color_range_name (GstVideoColorRange range)
 }
 
 static void
+gst_cuda_converter_fill_transform (ConstBuffer * cb,
+    GstVideoOrientationMethod direction, float sx, float sy, float ox, float oy)
+{
+  switch (direction) {
+    case GST_VIDEO_ORIENTATION_90R:
+      cb->transform_u[0] = 0;
+      cb->transform_u[1] = -sy;
+      cb->transform_v[0] = sx;
+      cb->transform_v[1] = 0;
+      cb->transform_offset[0] = ox;
+      cb->transform_offset[1] = oy + sy;
+      break;
+    case GST_VIDEO_ORIENTATION_180:
+      cb->transform_u[0] = -sx;
+      cb->transform_u[1] = 0;
+      cb->transform_v[0] = 0;
+      cb->transform_v[1] = -sy;
+      cb->transform_offset[0] = ox + sx;
+      cb->transform_offset[1] = oy + sy;
+      break;
+    case GST_VIDEO_ORIENTATION_90L:
+      cb->transform_u[0] = 0;
+      cb->transform_u[1] = sy;
+      cb->transform_v[0] = -sx;
+      cb->transform_v[1] = 0;
+      cb->transform_offset[0] = ox + sx;
+      cb->transform_offset[1] = oy;
+      break;
+    case GST_VIDEO_ORIENTATION_HORIZ:
+      cb->transform_u[0] = -sx;
+      cb->transform_u[1] = 0;
+      cb->transform_v[0] = 0;
+      cb->transform_v[1] = sy;
+      cb->transform_offset[0] = ox + sx;
+      cb->transform_offset[1] = oy;
+      break;
+    case GST_VIDEO_ORIENTATION_VERT:
+      cb->transform_u[0] = sx;
+      cb->transform_u[1] = 0;
+      cb->transform_v[0] = 0;
+      cb->transform_v[1] = -sy;
+      cb->transform_offset[0] = ox;
+      cb->transform_offset[1] = oy + sy;
+      break;
+    case GST_VIDEO_ORIENTATION_UL_LR:
+      cb->transform_u[0] = 0;
+      cb->transform_u[1] = sy;
+      cb->transform_v[0] = sx;
+      cb->transform_v[1] = 0;
+      cb->transform_offset[0] = ox;
+      cb->transform_offset[1] = oy;
+      break;
+    case GST_VIDEO_ORIENTATION_UR_LL:
+      cb->transform_u[0] = 0;
+      cb->transform_u[1] = -sy;
+      cb->transform_v[0] = -sx;
+      cb->transform_v[1] = 0;
+      cb->transform_offset[0] = ox + sx;
+      cb->transform_offset[1] = oy + sy;
+      break;
+    case GST_VIDEO_ORIENTATION_IDENTITY:
+    default:
+      cb->transform_u[0] = sx;
+      cb->transform_u[1] = 0;
+      cb->transform_v[0] = 0;
+      cb->transform_v[1] = sy;
+      cb->transform_offset[0] = ox;
+      cb->transform_offset[1] = oy;
+      break;
+  }
+}
+
+static void
 gst_cuda_converter_update_transform (GstCudaConverter * self, float input_width,
     float input_height)
 {
@@ -1190,73 +1417,8 @@ gst_cuda_converter_update_transform (GstCudaConverter * self, float input_width,
   float ox = (float) priv->src_x / input_width;
   float oy = (float) priv->src_y / input_height;
 
-  switch (priv->video_direction) {
-    case GST_VIDEO_ORIENTATION_90R:
-      priv->const_buf->transform_u[0] = 0;
-      priv->const_buf->transform_u[1] = -sx;
-      priv->const_buf->transform_v[0] = sx;
-      priv->const_buf->transform_v[1] = 0;
-      priv->const_buf->transform_offset[0] = ox;
-      priv->const_buf->transform_offset[1] = oy + sy;
-      break;
-    case GST_VIDEO_ORIENTATION_180:
-      priv->const_buf->transform_u[0] = -sx;
-      priv->const_buf->transform_u[1] = 0;
-      priv->const_buf->transform_v[0] = 0;
-      priv->const_buf->transform_v[1] = -sy;
-      priv->const_buf->transform_offset[0] = ox + sx;
-      priv->const_buf->transform_offset[1] = oy + sy;
-      break;
-    case GST_VIDEO_ORIENTATION_90L:
-      priv->const_buf->transform_u[0] = 0;
-      priv->const_buf->transform_u[1] = sy;
-      priv->const_buf->transform_v[0] = -sx;
-      priv->const_buf->transform_v[1] = 0;
-      priv->const_buf->transform_offset[0] = ox + sx;
-      priv->const_buf->transform_offset[1] = oy;
-      break;
-    case GST_VIDEO_ORIENTATION_HORIZ:
-      priv->const_buf->transform_u[0] = -sx;
-      priv->const_buf->transform_u[1] = 0;
-      priv->const_buf->transform_v[0] = 0;
-      priv->const_buf->transform_v[1] = sy;
-      priv->const_buf->transform_offset[0] = ox + sx;
-      priv->const_buf->transform_offset[1] = oy;
-      break;
-    case GST_VIDEO_ORIENTATION_VERT:
-      priv->const_buf->transform_u[0] = sx;
-      priv->const_buf->transform_u[1] = 0;
-      priv->const_buf->transform_v[0] = 0;
-      priv->const_buf->transform_v[1] = -sy;
-      priv->const_buf->transform_offset[0] = ox;
-      priv->const_buf->transform_offset[1] = oy + sy;
-      break;
-    case GST_VIDEO_ORIENTATION_UL_LR:
-      priv->const_buf->transform_u[0] = 0;
-      priv->const_buf->transform_u[1] = sy;
-      priv->const_buf->transform_v[0] = sx;
-      priv->const_buf->transform_v[1] = 0;
-      priv->const_buf->transform_offset[0] = ox;
-      priv->const_buf->transform_offset[1] = oy;
-      break;
-    case GST_VIDEO_ORIENTATION_UR_LL:
-      priv->const_buf->transform_u[0] = 0;
-      priv->const_buf->transform_u[1] = -sy;
-      priv->const_buf->transform_v[0] = -sx;
-      priv->const_buf->transform_v[1] = 0;
-      priv->const_buf->transform_offset[0] = ox + sx;
-      priv->const_buf->transform_offset[1] = oy + sy;
-      break;
-    case GST_VIDEO_ORIENTATION_IDENTITY:
-    default:
-      priv->const_buf->transform_u[0] = sx;
-      priv->const_buf->transform_u[1] = 0;
-      priv->const_buf->transform_v[0] = 0;
-      priv->const_buf->transform_v[1] = sy;
-      priv->const_buf->transform_offset[0] = ox;
-      priv->const_buf->transform_offset[1] = oy;
-      break;
-  }
+  gst_cuda_converter_fill_transform (priv->const_buf, priv->video_direction,
+      sx, sy, ox, oy);
 
   GST_DEBUG_OBJECT (self, "transform, sx: %lf, sy: %lf, ox: %lf, oy %lf, "
       "matrix: {%lf, %lf, %lf, %lf}, offset: {%lf, %lf}",
@@ -1573,6 +1735,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
     border_color[i] = CLAMP (border_color[i],
         border_color_matrix.min[i], border_color_matrix.max[i]);
   }
+  border_color[3] = 1.0;
 
   /* FIXME: handle primaries and transfer functions */
   priv->const_buf->do_convert = 0;
@@ -1954,8 +2117,41 @@ copy_config (const GstIdStr * fieldname, const GValue * value,
 static void
 gst_cuda_converter_set_config (GstCudaConverter * self, GstStructure * config)
 {
+  auto priv = self->priv;
+  gint val;
+
   gst_structure_foreach_id_str (config, copy_config, self);
   gst_structure_free (config);
+
+  if (gst_structure_get_enum (priv->config,
+          GST_VIDEO_CONVERTER_OPT_RESAMPLER_METHOD,
+          GST_TYPE_VIDEO_RESAMPLER_METHOD, &val)) {
+    auto method = (GstVideoResamplerMethod) val;
+    if (method != GST_VIDEO_RESAMPLER_METHOD_NEAREST &&
+        method != GST_VIDEO_RESAMPLER_METHOD_LINEAR &&
+        method != GST_VIDEO_RESAMPLER_METHOD_LANCZOS) {
+      GST_WARNING_OBJECT (self,
+          "Unsupported resampler method %d, falling back to linear", method);
+      method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+    }
+    priv->resampler_method = method;
+    priv->filter_mode = (method == GST_VIDEO_RESAMPLER_METHOD_NEAREST) ?
+        CU_TR_FILTER_MODE_POINT : CU_TR_FILTER_MODE_LINEAR;
+  }
+
+  if (gst_structure_get_enum (priv->config,
+          GST_VIDEO_CONVERTER_OPT_CHROMA_RESAMPLER_METHOD,
+          GST_TYPE_VIDEO_RESAMPLER_METHOD, &val)) {
+    auto method = (GstVideoResamplerMethod) val;
+    if (method != GST_VIDEO_RESAMPLER_METHOD_LINEAR &&
+        method != GST_VIDEO_RESAMPLER_METHOD_LANCZOS) {
+      GST_WARNING_OBJECT (self,
+          "Unsupported chroma resampler method %d, falling back to linear",
+          method);
+      method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+    }
+    priv->chroma_resampler_method = method;
+  }
 }
 
 static gboolean
@@ -1978,7 +2174,10 @@ default_stream_ordered_alloc_enabled (void)
  * @out_info: a #GstVideoInfo
  * @config: (transfer full) (nullable): a #GstStructure with configuration options
  *
- * Creates a new converter instance
+ * Creates a new converter instance.
+ *
+ * Supported @config options include %GST_VIDEO_CONVERTER_OPT_RESAMPLER_METHOD
+ * and %GST_VIDEO_CONVERTER_OPT_CHROMA_RESAMPLER_METHOD.
  *
  * Returns: (transfer full) (nullable): a new #GstCudaConverter instance
  * or %NULL if conversion is not supported
@@ -2130,6 +2329,1021 @@ out:
   return ret;
 }
 
+static gboolean
+gst_cuda_converter_swaps_axes (GstVideoOrientationMethod direction)
+{
+  return direction == GST_VIDEO_ORIENTATION_90R ||
+      direction == GST_VIDEO_ORIENTATION_90L ||
+      direction == GST_VIDEO_ORIENTATION_UL_LR ||
+      direction == GST_VIDEO_ORIENTATION_UR_LL;
+}
+
+static gboolean
+gst_cuda_converter_get_lanczos_format_info (GstVideoFormat format,
+    guint * n_planes, guint channels[GST_VIDEO_MAX_COMPONENTS],
+    guint w_sub[GST_VIDEO_MAX_COMPONENTS],
+    guint h_sub[GST_VIDEO_MAX_COMPONENTS],
+    gboolean is_chroma[GST_VIDEO_MAX_COMPONENTS])
+{
+  for (guint i = 0; i < GST_VIDEO_MAX_COMPONENTS; i++) {
+    channels[i] = 0;
+    w_sub[i] = 0;
+    h_sub[i] = 0;
+    is_chroma[i] = FALSE;
+  }
+
+  switch (format) {
+    case GST_VIDEO_FORMAT_NV12:
+    case GST_VIDEO_FORMAT_NV21:
+      *n_planes = 2;
+      channels[0] = 1;
+      channels[1] = 2;
+      w_sub[1] = 1;
+      h_sub[1] = 1;
+      is_chroma[1] = TRUE;
+      return TRUE;
+    case GST_VIDEO_FORMAT_I420:
+    case GST_VIDEO_FORMAT_YV12:
+      *n_planes = 3;
+      channels[0] = channels[1] = channels[2] = 1;
+      w_sub[1] = w_sub[2] = 1;
+      h_sub[1] = h_sub[2] = 1;
+      is_chroma[1] = is_chroma[2] = TRUE;
+      return TRUE;
+    case GST_VIDEO_FORMAT_Y42B:
+      *n_planes = 3;
+      channels[0] = channels[1] = channels[2] = 1;
+      w_sub[1] = w_sub[2] = 1;
+      is_chroma[1] = is_chroma[2] = TRUE;
+      return TRUE;
+    case GST_VIDEO_FORMAT_Y444:
+      *n_planes = 3;
+      channels[0] = channels[1] = channels[2] = 1;
+      is_chroma[1] = is_chroma[2] = TRUE;
+      return TRUE;
+    case GST_VIDEO_FORMAT_RGBA:
+    case GST_VIDEO_FORMAT_BGRA:
+    case GST_VIDEO_FORMAT_RGBx:
+    case GST_VIDEO_FORMAT_BGRx:
+    case GST_VIDEO_FORMAT_ARGB:
+    case GST_VIDEO_FORMAT_ABGR:
+    case GST_VIDEO_FORMAT_VUYA:
+      *n_planes = 1;
+      channels[0] = 4;
+      return TRUE;
+    case GST_VIDEO_FORMAT_RGBP:
+    case GST_VIDEO_FORMAT_BGRP:
+    case GST_VIDEO_FORMAT_GBR:
+      *n_planes = 3;
+      channels[0] = channels[1] = channels[2] = 1;
+      return TRUE;
+    case GST_VIDEO_FORMAT_GBRA:
+      *n_planes = 4;
+      channels[0] = channels[1] = channels[2] = channels[3] = 1;
+      return TRUE;
+    case GST_VIDEO_FORMAT_GRAY8:
+      *n_planes = 1;
+      channels[0] = 1;
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+static void
+gst_cuda_converter_get_border_plane_bytes (GstVideoFormat format, guint plane,
+    const ConstBuffer * cb, guint out[4])
+{
+  guint c0 = (guint) CLAMP ((gint) lrint ((double) cb->border_x * 255.0), 0, 255);
+  guint c1 = (guint) CLAMP ((gint) lrint ((double) cb->border_y * 255.0), 0, 255);
+  guint c2 = (guint) CLAMP ((gint) lrint ((double) cb->border_z * 255.0), 0, 255);
+  guint c3 = (guint) CLAMP ((gint) lrint ((double) cb->border_w * 255.0), 0, 255);
+
+  out[0] = out[1] = out[2] = out[3] = 0;
+
+  switch (format) {
+    case GST_VIDEO_FORMAT_NV12:
+      if (plane == 0) {
+        out[0] = c0;
+      } else {
+        out[0] = c1;
+        out[1] = c2;
+      }
+      break;
+    case GST_VIDEO_FORMAT_NV21:
+      if (plane == 0) {
+        out[0] = c0;
+      } else {
+        out[0] = c2;
+        out[1] = c1;
+      }
+      break;
+    case GST_VIDEO_FORMAT_I420:
+    case GST_VIDEO_FORMAT_Y42B:
+    case GST_VIDEO_FORMAT_Y444:
+    case GST_VIDEO_FORMAT_RGBP:
+      out[0] = (plane == 0) ? c0 : (plane == 1 ? c1 : c2);
+      break;
+    case GST_VIDEO_FORMAT_YV12:
+      out[0] = (plane == 0) ? c0 : (plane == 1 ? c2 : c1);
+      break;
+    case GST_VIDEO_FORMAT_BGRP:
+      out[0] = (plane == 0) ? c2 : (plane == 1 ? c1 : c0);
+      break;
+    case GST_VIDEO_FORMAT_GBR:
+    case GST_VIDEO_FORMAT_GBRA:
+      out[0] = (plane == 0) ? c1 : (plane == 1 ? c2 : (plane == 2 ? c0 : c3));
+      break;
+    case GST_VIDEO_FORMAT_RGBA:
+      out[0] = c0;
+      out[1] = c1;
+      out[2] = c2;
+      out[3] = c3;
+      break;
+    case GST_VIDEO_FORMAT_RGBx:
+      out[0] = c0;
+      out[1] = c1;
+      out[2] = c2;
+      out[3] = 255;
+      break;
+    case GST_VIDEO_FORMAT_BGRA:
+      out[0] = c2;
+      out[1] = c1;
+      out[2] = c0;
+      out[3] = c3;
+      break;
+    case GST_VIDEO_FORMAT_BGRx:
+      out[0] = c2;
+      out[1] = c1;
+      out[2] = c0;
+      out[3] = 255;
+      break;
+    case GST_VIDEO_FORMAT_ARGB:
+      out[0] = c3;
+      out[1] = c0;
+      out[2] = c1;
+      out[3] = c2;
+      break;
+    case GST_VIDEO_FORMAT_ABGR:
+      out[0] = c3;
+      out[1] = c2;
+      out[2] = c1;
+      out[3] = c0;
+      break;
+    case GST_VIDEO_FORMAT_VUYA:
+      out[0] = c2;
+      out[1] = c1;
+      out[2] = c0;
+      out[3] = c3;
+      break;
+    case GST_VIDEO_FORMAT_GRAY8:
+    default:
+      out[0] = c0;
+      break;
+  }
+}
+
+static double
+lanczos_sinc (double x)
+{
+  if (x == 0.0)
+    return 1.0;
+  x *= G_PI;
+  return sin (x) / x;
+}
+
+/* Computes 1D separable filter offsets and normalized weights for Lanczos-3
+ * (a=3) with anti-aliasing on downscale, or triangular anti-alias (downscale) /
+ * bilinear (upscale) for linear chroma resampling. */
+static gboolean
+lanczos_append_axis (guint in, guint out, gboolean use_lanczos,
+    GByteArray * bytes, GstCudaLanczosAxis * axis)
+{
+  if (in == 0 || out == 0)
+    return FALSE;
+
+  if (in == 1) {
+    gsize offset_size = static_cast < gsize > (out) * sizeof (guint32);
+    gsize end =
+        bytes->len + offset_size + static_cast < gsize > (out) * sizeof (gfloat);
+    if (end > G_MAXUINT32)
+      return FALSE;
+    axis->offsets = bytes->len;
+    axis->weights = bytes->len + offset_size;
+    axis->taps = 1;
+    g_byte_array_set_size (bytes, end);
+    guint32 *offsets =
+        reinterpret_cast < guint32 * >(bytes->data + axis->offsets);
+    gfloat *weights =
+        reinterpret_cast < gfloat * >(bytes->data + axis->weights);
+    for (guint j = 0; j < out; j++) {
+      offsets[j] = 0;
+      weights[j] = 1.0f;
+    }
+    return TRUE;
+  }
+
+  const double a = 3.0;
+  const double s = (double) in / out;
+  const gboolean down = out < in;
+  const gboolean bilinear = !use_lanczos && !down;
+  std::vector < float >lut;
+  float fscale, anchor;
+
+  if (use_lanczos) {
+    const int per_unit = 32;
+    const int n = (int) (2 * a * per_unit + 1);
+    lut.resize (n);
+    for (int i = 0; i < n; i++) {
+      float x = (float) (2 * a * (i - (n - 1) * 0.5f) / (n - 1));
+      lut[i] = fabsf (x) >= a ? 0.0f :
+          (float) (lanczos_sinc (x) * lanczos_sinc (x / a));
+    }
+    float radius = down ? (float) (a * s) : (float) a;
+    float support = 2.0f * MAX ((float) a, radius);
+    fscale = (n - 1) / support;
+    anchor = support * 0.5f;
+  } else {
+    lut = { 0.0f, 1.0f, 0.0f };
+    float radius = down ? (float) s : 1.0f;
+    float support = MAX (1.0f, 2.0f * radius);
+    fscale = (lut.size () - 1) / support;
+    anchor = support * 0.5f;
+  }
+  const int n_coeffs = (int) lut.size ();
+
+  int raw_taps = bilinear ? 2 : (int) ceilf ((n_coeffs - 1) / fscale);
+  if (raw_taps < 1)
+    raw_taps = 1;
+  int taps = CLAMP (raw_taps, 1, (int) in);
+
+  gsize offset_size = static_cast < gsize > (out) * sizeof (guint32);
+  gsize tap_count = static_cast < gsize > (out) * taps;
+  gsize end = bytes->len + offset_size + tap_count * sizeof (gfloat);
+  if (end > G_MAXUINT32)
+    return FALSE;
+
+  axis->offsets = bytes->len;
+  axis->weights = bytes->len + offset_size;
+  axis->taps = taps;
+  g_byte_array_set_size (bytes, end);
+  guint32 *offsets =
+      reinterpret_cast < guint32 * >(bytes->data + axis->offsets);
+  gfloat *weights =
+      reinterpret_cast < gfloat * >(bytes->data + axis->weights);
+
+  int eval_taps = bilinear ? taps : raw_taps;
+  std::vector < int >index (eval_taps);
+  std::vector < float >coeff (eval_taps);
+  std::vector < float >folded (taps);
+  for (guint j = 0; j < out; j++) {
+    if (bilinear) {
+      float centre = (float) j * (float) s + 0.5f * (float) s - 0.5f;
+      int s0 = (int) floorf (centre);
+      float d = centre - s0;
+      index[0] = s0;
+      coeff[0] = 1.0f - d;
+      if (taps > 1) {
+        index[1] = s0 + 1;
+        coeff[1] = d;
+      } else {
+        index[0] = 0;
+        coeff[0] = 1.0f;
+      }
+    } else {
+      float start_f = (float) j * (float) s + (0.5f * (float) s - 0.5f - anchor);
+      int start = (int) ceilf (start_f);
+      float f = (start - start_f) * fscale;
+      for (int k = 0; k < eval_taps; k++) {
+        float x = f + k * fscale;
+        float v = 0.0f;
+        if (x > -1.0f && x < n_coeffs) {
+          int x0 = (int) floorf (x);
+          int x1 = x0 + 1;
+          float f0 = x0 < 0 ? 0.0f : lut[x0];
+          float f1 = x1 >= n_coeffs ? 0.0f : lut[x1];
+          v = f0 + (x - x0) * (f1 - f0);
+        }
+        index[k] = start + k;
+        coeff[k] = v;
+      }
+    }
+
+    float total = 0.0f;
+    for (int k = 0; k < eval_taps; k++)
+      total += coeff[k];
+    float norm = bilinear ? 1.0f : (total != 0.0f ? 1.0f / total : 1.0f);
+
+    int first = CLAMP (index[0], 0, (int) in - taps);
+    offsets[j] = first;
+    std::fill (folded.begin (), folded.end (), 0.0f);
+    for (int k = 0; k < eval_taps; k++)
+      folded[CLAMP (index[k], 0, (int) in - 1) - first] += coeff[k] * norm;
+    for (int k = 0; k < taps; k++)
+      weights[static_cast < gsize > (j) * taps + k] = folded[k];
+  }
+
+  for (guint j = 0; j < out; j++) {
+    if (offsets[j] + axis->taps > in || (j > 0 && offsets[j] < offsets[j - 1]))
+      return FALSE;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+gst_cuda_converter_ensure_lanczos_kernels (GstCudaConverter * self)
+{
+  auto priv = self->priv;
+
+  if (priv->lanczos_func && priv->fill_border_func)
+    return TRUE;
+
+  guint cuda_device;
+  g_object_get (self->context, "cuda-device-id", &cuda_device, nullptr);
+
+  const gboolean use_library = gst_cuda_library_symbol_loaded ();
+  const std::string module_name = "GstCudaConverterLanczos";
+  const std::string lib_key =
+      module_name + "_device_" + std::to_string (cuda_device);
+  const gchar *program = nullptr;
+  CUresult ret;
+
+  if (use_library &&
+      gst_cuda_converter_lookup_cached_library_func (self, lib_key,
+          "GstCudaConverterLanczos_u8", &priv->lanczos_func) &&
+      gst_cuda_converter_lookup_cached_library_func (self, lib_key,
+          "GstCudaConverterFillBorder_u8", &priv->fill_border_func)) {
+    return TRUE;
+  }
+
+  priv->lanczos_func = nullptr;
+  priv->fill_border_func = nullptr;
+
+  auto precompiled = g_precompiled_ptx_table.find (module_name);
+  if (precompiled != g_precompiled_ptx_table.end ()) {
+    program = precompiled->second;
+    GST_DEBUG_OBJECT (self, "Precompiled Lanczos PTX available");
+    if (use_library) {
+      if (!gst_cuda_converter_load_library_func (self, lib_key, program,
+              "GstCudaConverterLanczos_u8", &priv->lanczos_func) ||
+          !gst_cuda_converter_lookup_cached_library_func (self, lib_key,
+              "GstCudaConverterFillBorder_u8", &priv->fill_border_func)) {
+        GST_WARNING_OBJECT (self,
+            "Could not load Lanczos library from precompiled PTX");
+        priv->lanczos_func = nullptr;
+        priv->fill_border_func = nullptr;
+        program = nullptr;
+      }
+    } else {
+      ret = CuModuleLoadData (&priv->lanczos_module, program);
+      if (ret != CUDA_SUCCESS) {
+        GST_WARNING_OBJECT (self,
+            "Could not load Lanczos module from precompiled PTX");
+        priv->lanczos_module = nullptr;
+        program = nullptr;
+      }
+    }
+  }
+
+  if (!program) {
+    std::string cubin_name = lib_key;
+    {
+      std::lock_guard < std::mutex > lk (g_kernel_table_lock);
+      auto cubin = g_cubin_table.find (cubin_name);
+      if (cubin == g_cubin_table.end ()) {
+        GST_DEBUG_OBJECT (self, "Building Lanczos CUBIN");
+        program =
+            gst_cuda_nvrtc_compile_cubin (GstCudaConverterLanczos_str,
+            cuda_device);
+        if (program)
+          g_cubin_table[cubin_name] = program;
+      } else {
+        GST_DEBUG_OBJECT (self, "Found cached Lanczos CUBIN");
+        program = cubin->second;
+      }
+    }
+
+    if (program) {
+      if (use_library) {
+        if (!gst_cuda_converter_load_library_func (self, lib_key, program,
+                "GstCudaConverterLanczos_u8", &priv->lanczos_func) ||
+            !gst_cuda_converter_lookup_cached_library_func (self, lib_key,
+                "GstCudaConverterFillBorder_u8", &priv->fill_border_func)) {
+          GST_WARNING_OBJECT (self,
+              "Could not load Lanczos library from CUBIN");
+          priv->lanczos_func = nullptr;
+          priv->fill_border_func = nullptr;
+          program = nullptr;
+        }
+      } else {
+        ret = CuModuleLoadData (&priv->lanczos_module, program);
+        if (ret != CUDA_SUCCESS) {
+          GST_WARNING_OBJECT (self,
+              "Could not load Lanczos module from CUBIN");
+          priv->lanczos_module = nullptr;
+          program = nullptr;
+        }
+      }
+    }
+
+    if (!program) {
+      std::lock_guard < std::mutex > lk (g_kernel_table_lock);
+      auto ptx = g_ptx_table.find (module_name);
+      if (ptx == g_ptx_table.end ()) {
+        GST_DEBUG_OBJECT (self, "Building Lanczos PTX");
+        program = gst_cuda_nvrtc_compile (GstCudaConverterLanczos_str);
+        if (program)
+          g_ptx_table[module_name] = program;
+      } else {
+        GST_DEBUG_OBJECT (self, "Found cached Lanczos PTX");
+        program = ptx->second;
+      }
+    }
+
+    if (program && !priv->lanczos_func && !priv->lanczos_module) {
+      if (use_library) {
+        if (!gst_cuda_converter_load_library_func (self, lib_key, program,
+                "GstCudaConverterLanczos_u8", &priv->lanczos_func) ||
+            !gst_cuda_converter_lookup_cached_library_func (self, lib_key,
+                "GstCudaConverterFillBorder_u8", &priv->fill_border_func)) {
+          GST_ERROR_OBJECT (self, "Could not load Lanczos library from PTX");
+          priv->lanczos_func = nullptr;
+          priv->fill_border_func = nullptr;
+          return FALSE;
+        }
+      } else {
+        ret = CuModuleLoadData (&priv->lanczos_module, program);
+        if (ret != CUDA_SUCCESS) {
+          GST_ERROR_OBJECT (self, "Could not load Lanczos module from PTX");
+          priv->lanczos_module = nullptr;
+          return FALSE;
+        }
+      }
+    }
+  }
+
+  if (!use_library) {
+    if (!priv->lanczos_module) {
+      GST_ERROR_OBJECT (self, "Couldn't load Lanczos module");
+      return FALSE;
+    }
+
+    ret = CuModuleGetFunction (&priv->lanczos_func, priv->lanczos_module,
+        "GstCudaConverterLanczos_u8");
+    if (!gst_cuda_result (ret)) {
+      GST_ERROR_OBJECT (self, "Could not get Lanczos kernel function");
+      return FALSE;
+    }
+
+    ret = CuModuleGetFunction (&priv->fill_border_func, priv->lanczos_module,
+        "GstCudaConverterFillBorder_u8");
+    if (!gst_cuda_result (ret)) {
+      GST_ERROR_OBJECT (self, "Could not get fill border kernel function");
+      return FALSE;
+    }
+  }
+
+  return priv->lanczos_func != nullptr && priv->fill_border_func != nullptr;
+}
+
+static gboolean
+gst_cuda_converter_lanczos_stream_changed (GstCudaConverter * self,
+    GstCudaStream * stream)
+{
+  auto priv = self->priv;
+
+  if (!priv->last_lanczos_stream && !priv->last_lanczos_used_default_stream)
+    return FALSE;
+
+  if (stream == nullptr)
+    return !priv->last_lanczos_used_default_stream;
+
+  return priv->last_lanczos_used_default_stream ||
+      priv->last_lanczos_stream != stream;
+}
+
+static void
+gst_cuda_converter_sync_lanczos_streams (GstCudaConverter * self,
+    GstCudaStream * stream)
+{
+  auto priv = self->priv;
+  auto cur = gst_cuda_stream_get_handle (stream);
+  CUstream prev = nullptr;
+
+  if (priv->last_lanczos_stream) {
+    prev = gst_cuda_stream_get_handle (priv->last_lanczos_stream);
+    if (prev)
+      CuStreamSynchronize (prev);
+  } else if (priv->last_lanczos_used_default_stream) {
+    CuStreamSynchronize (nullptr);
+  }
+
+  if (cur && cur != prev)
+    CuStreamSynchronize (cur);
+}
+
+static void
+gst_cuda_converter_record_lanczos_stream (GstCudaConverter * self,
+    GstCudaStream * stream)
+{
+  auto priv = self->priv;
+
+  if (priv->last_lanczos_stream != stream) {
+    gst_clear_cuda_stream (&priv->last_lanczos_stream);
+    if (stream)
+      priv->last_lanczos_stream = gst_cuda_stream_ref (stream);
+  }
+  priv->last_lanczos_used_default_stream = (stream == nullptr);
+}
+
+static gboolean
+gst_cuda_converter_update_lanczos_params (GstCudaConverter * self,
+    const GstCudaLanczosParamKey & key, const gboolean is_chroma[4],
+    GstCudaStream * stream)
+{
+  auto priv = self->priv;
+
+  if (priv->lanczos_key_valid && priv->lanczos_params_dev &&
+      priv->lanczos_key == key) {
+    return TRUE;
+  }
+
+  GstCudaLanczosParameters geometry = {};
+  geometry.direction = (guint32) key.direction;
+
+  g_autoptr (GByteArray) bytes = g_byte_array_new ();
+  g_byte_array_set_size (bytes, sizeof (geometry));
+
+  for (guint p = 0; p < key.n_planes; p++) {
+    if (key.src_w[p] == key.dst_w[p] && key.src_h[p] == key.dst_h[p])
+      continue;
+
+    gboolean use_lanczos = !is_chroma[p] ||
+        key.chroma_method == GST_VIDEO_RESAMPLER_METHOD_LANCZOS;
+    if (!lanczos_append_axis (key.src_w[p], key.dst_w[p], use_lanczos,
+            bytes, &geometry.horizontal[p]) ||
+        !lanczos_append_axis (key.src_h[p], key.dst_h[p], use_lanczos,
+            bytes, &geometry.vertical[p])) {
+      GST_WARNING_OBJECT (self, "Failed to compute Lanczos table for plane %u",
+          p);
+      return FALSE;
+    }
+  }
+
+  memcpy (bytes->data, &geometry, sizeof (geometry));
+
+  /* Sync any prior stream reading lanczos_params_dev before overwriting or
+   * reallocating, then upload synchronously so bytes->data is consumed before
+   * being freed. Parameter rebuilds only occur on geometry/direction change. */
+  if (priv->lanczos_params_dev)
+    gst_cuda_converter_sync_lanczos_streams (self, stream);
+
+  priv->lanczos_key_valid = FALSE;
+
+  if (bytes->len > priv->lanczos_params_cap) {
+    if (priv->lanczos_params_dev) {
+      CuMemFree (priv->lanczos_params_dev);
+      priv->lanczos_params_dev = 0;
+      priv->lanczos_params_cap = 0;
+    }
+    if (!gst_cuda_result (CuMemAlloc (&priv->lanczos_params_dev, bytes->len))) {
+      GST_ERROR_OBJECT (self, "Failed to allocate Lanczos parameter buffer");
+      return FALSE;
+    }
+    priv->lanczos_params_cap = bytes->len;
+  }
+
+  if (!gst_cuda_result (CuMemcpyHtoD (priv->lanczos_params_dev,
+              bytes->data, bytes->len))) {
+    GST_ERROR_OBJECT (self, "Failed to upload Lanczos parameter buffer");
+    return FALSE;
+  }
+
+  priv->lanczos_params_size = bytes->len;
+  priv->lanczos_key = key;
+  priv->lanczos_key_valid = TRUE;
+  gst_cuda_converter_record_lanczos_stream (self, stream);
+  return TRUE;
+}
+
+static gboolean
+gst_cuda_converter_launch_lanczos_planes (GstCudaConverter * self,
+    guint n_planes, const guint channels[4],
+    const guint8 * src_ptrs[4], const guint64 src_pitches[4],
+    const guint src_w[4], const guint src_h[4],
+    guint8 * dst_ptrs[4], const guint64 dst_pitches[4],
+    const guint dst_w[4], const guint dst_h[4],
+    const guint dst_off_x[4], const guint dst_off_y[4],
+    GstCudaStream * stream)
+{
+  auto priv = self->priv;
+  auto stream_handle = gst_cuda_stream_get_handle (stream);
+  const guint block_x = 32;
+
+  if (gst_cuda_converter_lanczos_stream_changed (self, stream))
+    gst_cuda_converter_sync_lanczos_streams (self, stream);
+  const guint block_y = 8;
+  const guint rows_per_block = 32;
+
+  for (guint p = 0; p < n_planes; p++) {
+    CUdeviceptr src_dev = (CUdeviceptr) src_ptrs[p];
+    CUdeviceptr dst_dev = (CUdeviceptr) dst_ptrs[p];
+    unsigned long long sp = (unsigned long long) src_pitches[p];
+    unsigned long long dp = (unsigned long long) dst_pitches[p];
+    unsigned int sw = src_w[p];
+    unsigned int sh = src_h[p];
+    unsigned int dw = dst_w[p];
+    unsigned int dh = dst_h[p];
+    unsigned int ox = dst_off_x[p];
+    unsigned int oy = dst_off_y[p];
+    unsigned int ch = channels[p];
+    unsigned int plane = p;
+    CUdeviceptr params = priv->lanczos_params_dev;
+    unsigned int params_size = priv->lanczos_params_size;
+
+    gpointer args[] = { &src_dev, &sp, &dst_dev, &dp, &sw, &sh, &dw, &dh,
+      &ox, &oy, &ch, &plane, &params, &params_size
+    };
+
+    guint grid_x = DIV_UP (dw * ch, block_x);
+    guint grid_y = DIV_UP (dh, rows_per_block);
+
+    CUresult ret = CuLaunchKernel (priv->lanczos_func, grid_x, grid_y, 1,
+        block_x, block_y, 1, 0, stream_handle, args, nullptr);
+    if (!gst_cuda_result (ret)) {
+      GST_ERROR_OBJECT (self, "Failed to launch Lanczos kernel on plane %u", p);
+      if (p > 0)
+        CuStreamSynchronize (stream_handle);
+      return FALSE;
+    }
+    if (p == 0)
+      gst_cuda_converter_record_lanczos_stream (self, stream);
+  }
+
+  return TRUE;
+}
+
+static gboolean
+gst_cuda_converter_rect_aligned (gint x, gint y, gint w, gint h,
+    gint frame_w, gint frame_h, guint n_planes, const guint w_sub[4],
+    const guint h_sub[4])
+{
+  if (x < 0 || y < 0 || w < 0 || h < 0 ||
+      x + w > frame_w || y + h > frame_h)
+    return FALSE;
+
+  for (guint p = 0; p < n_planes; p++) {
+    guint wm = (1u << w_sub[p]) - 1u;
+    guint hm = (1u << h_sub[p]) - 1u;
+    if ((x & wm) != 0 || (y & hm) != 0)
+      return FALSE;
+    if (w < frame_w && (w & wm) != 0)
+      return FALSE;
+    if (h < frame_h && (h & hm) != 0)
+      return FALSE;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+gst_cuda_converter_try_lanczos_direct (GstCudaConverter * self,
+    GstVideoFrame * src_frame, GstVideoFrame * dst_frame,
+    GstCudaMemory * cmem, GstCudaStream * stream, gboolean * handled)
+{
+  auto priv = self->priv;
+  *handled = FALSE;
+
+  GstVideoFormat in_fmt = GST_VIDEO_INFO_FORMAT (&priv->in_info);
+  GstVideoFormat out_fmt = GST_VIDEO_INFO_FORMAT (&priv->out_info);
+
+  if (in_fmt != out_fmt || priv->const_buf->do_convert ||
+      priv->blend || priv->alpha != 1.0 || priv->const_buf->premultiplied_alpha)
+    return TRUE;
+
+  guint n_planes = 0;
+  guint channels[GST_VIDEO_MAX_COMPONENTS];
+  guint w_sub[GST_VIDEO_MAX_COMPONENTS];
+  guint h_sub[GST_VIDEO_MAX_COMPONENTS];
+  gboolean is_chroma[GST_VIDEO_MAX_COMPONENTS];
+
+  if (!gst_cuda_converter_get_lanczos_format_info (in_fmt, &n_planes,
+          channels, w_sub, h_sub, is_chroma))
+    return TRUE;
+
+  gint src_frame_w = cmem->info.width;
+  gint src_frame_h = cmem->info.height;
+  gint dst_frame_w = GST_VIDEO_FRAME_WIDTH (dst_frame);
+  gint dst_frame_h = GST_VIDEO_FRAME_HEIGHT (dst_frame);
+
+  if (priv->src_width <= 0 || priv->src_height <= 0)
+    return TRUE;
+
+  if (!gst_cuda_converter_rect_aligned (priv->src_x, priv->src_y,
+          priv->src_width, priv->src_height, src_frame_w, src_frame_h,
+          n_planes, w_sub, h_sub))
+    return TRUE;
+
+  if (!gst_cuda_converter_rect_aligned (priv->dest_x, priv->dest_y,
+          priv->dest_width, priv->dest_height, dst_frame_w, dst_frame_h,
+          n_planes, w_sub, h_sub))
+    return TRUE;
+
+  if (!gst_cuda_converter_ensure_lanczos_kernels (self))
+    return FALSE;
+
+  auto stream_handle = gst_cuda_stream_get_handle (stream);
+  gboolean has_border = (priv->dest_x != 0 || priv->dest_y != 0 ||
+      priv->dest_width != dst_frame_w || priv->dest_height != dst_frame_h);
+
+  gboolean swaps_axes = gst_cuda_converter_swaps_axes (priv->video_direction);
+  GstCudaLanczosParamKey key;
+  const guint8 *src_ptrs[GST_VIDEO_MAX_COMPONENTS] = { nullptr, };
+  guint64 src_pitches[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint8 *dst_ptrs[GST_VIDEO_MAX_COMPONENTS] = { nullptr, };
+  guint64 dst_pitches[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint dst_off_x[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint dst_off_y[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+
+  if (priv->dest_width > 0 && priv->dest_height > 0) {
+    key.format = in_fmt;
+    key.direction = priv->video_direction;
+    key.chroma_method = priv->chroma_resampler_method;
+    key.n_planes = n_planes;
+
+    for (guint p = 0; p < n_planes; p++) {
+      guint sx_p = (guint) priv->src_x >> w_sub[p];
+      guint sy_p = (guint) priv->src_y >> h_sub[p];
+      guint sw_p = (priv->src_x == 0 && priv->src_width == src_frame_w) ?
+          (guint) GST_VIDEO_INFO_COMP_WIDTH (&cmem->info, p) :
+          ((guint) priv->src_width >> w_sub[p]);
+      guint sh_p = (priv->src_y == 0 && priv->src_height == src_frame_h) ?
+          (guint) GST_VIDEO_INFO_COMP_HEIGHT (&cmem->info, p) :
+          ((guint) priv->src_height >> h_sub[p]);
+
+      guint out_p_w = (priv->dest_x == 0 && priv->dest_width == dst_frame_w) ?
+          (guint) GST_VIDEO_FRAME_COMP_WIDTH (dst_frame, p) :
+          ((guint) priv->dest_width >> w_sub[p]);
+      guint out_p_h = (priv->dest_y == 0 && priv->dest_height == dst_frame_h) ?
+          (guint) GST_VIDEO_FRAME_COMP_HEIGHT (dst_frame, p) :
+          ((guint) priv->dest_height >> h_sub[p]);
+
+      key.src_w[p] = sw_p;
+      key.src_h[p] = sh_p;
+      key.dst_w[p] = swaps_axes ? out_p_h : out_p_w;
+      key.dst_h[p] = swaps_axes ? out_p_w : out_p_h;
+
+      src_pitches[p] = (guint64) GST_VIDEO_FRAME_PLANE_STRIDE (src_frame, p);
+      src_ptrs[p] = (const guint8 *) GST_VIDEO_FRAME_PLANE_DATA (src_frame, p) +
+          sy_p * src_pitches[p] + sx_p * channels[p];
+
+      dst_pitches[p] = (guint64) GST_VIDEO_FRAME_PLANE_STRIDE (dst_frame, p);
+      dst_ptrs[p] = (guint8 *) GST_VIDEO_FRAME_PLANE_DATA (dst_frame, p);
+      dst_off_x[p] = (guint) priv->dest_x >> w_sub[p];
+      dst_off_y[p] = (guint) priv->dest_y >> h_sub[p];
+    }
+
+    if (!gst_cuda_converter_update_lanczos_params (self, key, is_chroma,
+            stream))
+      return TRUE;
+  }
+
+  if (priv->fill_border && has_border) {
+    for (guint p = 0; p < n_planes; p++) {
+      CUdeviceptr dst_dev = (CUdeviceptr) GST_VIDEO_FRAME_PLANE_DATA (dst_frame, p);
+      unsigned long long dp =
+          (unsigned long long) GST_VIDEO_FRAME_PLANE_STRIDE (dst_frame, p);
+      unsigned int pw = GST_VIDEO_FRAME_COMP_WIDTH (dst_frame, p);
+      unsigned int ph = GST_VIDEO_FRAME_COMP_HEIGHT (dst_frame, p);
+      unsigned int left = (unsigned int) priv->dest_x >> w_sub[p];
+      unsigned int top = (unsigned int) priv->dest_y >> h_sub[p];
+      unsigned int right = (priv->dest_x == 0 && priv->dest_width == dst_frame_w) ?
+          pw : (unsigned int) (priv->dest_x + priv->dest_width) >> w_sub[p];
+      unsigned int bottom = (priv->dest_y == 0 && priv->dest_height == dst_frame_h) ?
+          ph : (unsigned int) (priv->dest_y + priv->dest_height) >> h_sub[p];
+      unsigned int ch = channels[p];
+      guint bvals[4];
+      gst_cuda_converter_get_border_plane_bytes (out_fmt, p, priv->const_buf, bvals);
+      unsigned int v0 = bvals[0], v1 = bvals[1], v2 = bvals[2], v3 = bvals[3];
+
+      gpointer bargs[] = { &dst_dev, &dp, &pw, &ph, &left, &top, &right,
+        &bottom, &ch, &v0, &v1, &v2, &v3
+      };
+
+      CUresult ret = CuLaunchKernel (priv->fill_border_func,
+          DIV_UP (pw, CUDA_BLOCK_X), DIV_UP (ph, CUDA_BLOCK_Y), 1,
+          CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0, stream_handle, bargs, nullptr);
+      if (!gst_cuda_result (ret)) {
+        GST_ERROR_OBJECT (self, "Failed to launch border fill kernel on plane %u", p);
+        return FALSE;
+      }
+    }
+  }
+
+  if (priv->dest_width == 0 || priv->dest_height == 0) {
+    *handled = TRUE;
+    return TRUE;
+  }
+
+  if (!gst_cuda_converter_launch_lanczos_planes (self, n_planes, channels,
+          src_ptrs, src_pitches, key.src_w, key.src_h,
+          dst_ptrs, dst_pitches, key.dst_w, key.dst_h,
+          dst_off_x, dst_off_y, stream))
+    return FALSE;
+
+  *handled = TRUE;
+  return TRUE;
+}
+
+static gboolean
+gst_cuda_converter_try_lanczos_prescale (GstCudaConverter * self,
+    GstVideoFrame * src_frame, GstCudaMemory * cmem, GstCudaStream * stream,
+    CUtexObject * texture, gboolean * prescaled)
+{
+  auto priv = self->priv;
+  auto stream_handle = gst_cuda_stream_get_handle (stream);
+  *prescaled = FALSE;
+
+  gboolean swaps_axes = gst_cuda_converter_swaps_axes (priv->video_direction);
+  gint pre_w = swaps_axes ? priv->dest_height : priv->dest_width;
+  gint pre_h = swaps_axes ? priv->dest_width : priv->dest_height;
+
+  if (pre_w <= 0 || pre_h <= 0 || pre_w > 16384 || pre_h > 16384 ||
+      priv->src_width <= 0 || priv->src_height <= 0)
+    return TRUE;
+
+  if (priv->src_width == pre_w && priv->src_height == pre_h)
+    return TRUE;
+
+  GstVideoFormat stage_fmt = priv->unpack_func ?
+      GST_VIDEO_INFO_FORMAT (&priv->texture_info) :
+      GST_VIDEO_INFO_FORMAT (&priv->in_info);
+
+  guint n_planes = 0;
+  guint channels[GST_VIDEO_MAX_COMPONENTS];
+  guint w_sub[GST_VIDEO_MAX_COMPONENTS];
+  guint h_sub[GST_VIDEO_MAX_COMPONENTS];
+  gboolean is_chroma[GST_VIDEO_MAX_COMPONENTS];
+
+  if (!gst_cuda_converter_get_lanczos_format_info (stage_fmt, &n_planes,
+          channels, w_sub, h_sub, is_chroma))
+    return TRUE;
+
+  gint src_frame_w = cmem->info.width;
+  gint src_frame_h = cmem->info.height;
+
+  if (!gst_cuda_converter_rect_aligned (priv->src_x, priv->src_y,
+          priv->src_width, priv->src_height, src_frame_w, src_frame_h,
+          n_planes, w_sub, h_sub))
+    return TRUE;
+
+  if (!gst_cuda_converter_ensure_lanczos_kernels (self))
+    return FALSE;
+
+  if (priv->unpack_func) {
+    if (!priv->fallback_mem) {
+      gst_video_info_set_format (&priv->texture_info,
+          GST_VIDEO_INFO_FORMAT (&priv->texture_info), cmem->info.width,
+          cmem->info.height);
+      if (priv->stream) {
+        priv->fallback_mem =
+            (GstCudaMemory *) gst_cuda_allocator_alloc_stream_ordered (nullptr,
+            self->context, priv->stream, &priv->texture_info);
+      } else {
+        priv->fallback_mem =
+            (GstCudaMemory *) gst_cuda_allocator_alloc (nullptr,
+            self->context, nullptr, &priv->texture_info);
+      }
+      if (!priv->fallback_mem) {
+        GST_ERROR_OBJECT (self, "Couldn't create unpack memory");
+        return FALSE;
+      }
+    }
+    if (!gst_cuda_converter_unpack_rgb (self, src_frame, stream_handle))
+      return FALSE;
+  }
+
+  if (priv->lanczos_tmp_mem &&
+      (priv->lanczos_tmp_mem->info.width != pre_w ||
+          priv->lanczos_tmp_mem->info.height != pre_h ||
+          GST_VIDEO_INFO_FORMAT (&priv->lanczos_tmp_mem->info) != stage_fmt)) {
+    gst_cuda_converter_sync_lanczos_streams (self, stream);
+    gst_memory_unref ((GstMemory *) priv->lanczos_tmp_mem);
+    priv->lanczos_tmp_mem = nullptr;
+  }
+
+  if (!priv->lanczos_tmp_mem) {
+    GstVideoInfo tmp_info;
+    gst_video_info_set_format (&tmp_info, stage_fmt, pre_w, pre_h);
+    priv->lanczos_tmp_mem =
+        (GstCudaMemory *) gst_cuda_allocator_alloc (nullptr, self->context,
+        nullptr, &tmp_info);
+    if (!priv->lanczos_tmp_mem) {
+      GST_ERROR_OBJECT (self, "Couldn't allocate Lanczos intermediate buffer");
+      return FALSE;
+    }
+  } else if (gst_cuda_converter_lanczos_stream_changed (self, stream)) {
+    gst_cuda_converter_sync_lanczos_streams (self, stream);
+  }
+
+  GstMapInfo src_map = GST_MAP_INFO_INIT;
+  GstMapInfo dst_map = GST_MAP_INFO_INIT;
+
+  if (priv->unpack_func) {
+    if (!gst_memory_map ((GstMemory *) priv->fallback_mem, &src_map,
+            GST_MAP_READ_CUDA)) {
+      GST_ERROR_OBJECT (self, "Couldn't map unpacked source buffer");
+      return FALSE;
+    }
+  }
+
+  if (!gst_memory_map ((GstMemory *) priv->lanczos_tmp_mem, &dst_map,
+          GST_MAP_WRITE_CUDA)) {
+    if (priv->unpack_func)
+      gst_memory_unmap ((GstMemory *) priv->fallback_mem, &src_map);
+    GST_ERROR_OBJECT (self, "Couldn't map Lanczos intermediate buffer");
+    return FALSE;
+  }
+
+  GstCudaLanczosParamKey key;
+  key.format = stage_fmt;
+  key.direction = GST_VIDEO_ORIENTATION_IDENTITY;
+  key.chroma_method = priv->chroma_resampler_method;
+  key.n_planes = n_planes;
+
+  const guint8 *src_ptrs[GST_VIDEO_MAX_COMPONENTS] = { nullptr, };
+  guint64 src_pitches[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint8 *dst_ptrs[GST_VIDEO_MAX_COMPONENTS] = { nullptr, };
+  guint64 dst_pitches[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint dst_off_x[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+  guint dst_off_y[GST_VIDEO_MAX_COMPONENTS] = { 0, };
+
+  const GstVideoInfo *src_info_ref =
+      priv->unpack_func ? &priv->fallback_mem->info : &cmem->info;
+
+  for (guint p = 0; p < n_planes; p++) {
+    guint sx_p = (guint) priv->src_x >> w_sub[p];
+    guint sy_p = (guint) priv->src_y >> h_sub[p];
+    guint sw_p = (priv->src_x == 0 && priv->src_width == src_frame_w) ?
+        (guint) GST_VIDEO_INFO_COMP_WIDTH (src_info_ref, p) :
+        ((guint) priv->src_width >> w_sub[p]);
+    guint sh_p = (priv->src_y == 0 && priv->src_height == src_frame_h) ?
+        (guint) GST_VIDEO_INFO_COMP_HEIGHT (src_info_ref, p) :
+        ((guint) priv->src_height >> h_sub[p]);
+
+    key.src_w[p] = sw_p;
+    key.src_h[p] = sh_p;
+    key.dst_w[p] =
+        (guint) GST_VIDEO_INFO_COMP_WIDTH (&priv->lanczos_tmp_mem->info, p);
+    key.dst_h[p] =
+        (guint) GST_VIDEO_INFO_COMP_HEIGHT (&priv->lanczos_tmp_mem->info, p);
+
+    if (priv->unpack_func) {
+      src_pitches[p] = (guint64) priv->fallback_mem->info.stride[p];
+      src_ptrs[p] = (const guint8 *) src_map.data +
+          priv->fallback_mem->info.offset[p] +
+          sy_p * src_pitches[p] + sx_p * channels[p];
+    } else {
+      src_pitches[p] = (guint64) GST_VIDEO_FRAME_PLANE_STRIDE (src_frame, p);
+      src_ptrs[p] = (const guint8 *) GST_VIDEO_FRAME_PLANE_DATA (src_frame, p) +
+          sy_p * src_pitches[p] + sx_p * channels[p];
+    }
+
+    dst_pitches[p] = (guint64) priv->lanczos_tmp_mem->info.stride[p];
+    dst_ptrs[p] =
+        (guint8 *) dst_map.data + priv->lanczos_tmp_mem->info.offset[p];
+  }
+
+  gboolean ok = gst_cuda_converter_update_lanczos_params (self, key, is_chroma,
+      stream);
+  if (ok) {
+    ok = gst_cuda_converter_launch_lanczos_planes (self, n_planes, channels,
+        src_ptrs, src_pitches, key.src_w, key.src_h,
+        dst_ptrs, dst_pitches, key.dst_w, key.dst_h,
+        dst_off_x, dst_off_y, stream);
+  }
+
+  gst_memory_unmap ((GstMemory *) priv->lanczos_tmp_mem, &dst_map);
+  if (priv->unpack_func)
+    gst_memory_unmap ((GstMemory *) priv->fallback_mem, &src_map);
+
+  if (!ok)
+    return FALSE;
+
+  for (guint p = 0; p < n_planes; p++) {
+    if (!gst_cuda_memory_get_texture (priv->lanczos_tmp_mem, p,
+            CU_TR_FILTER_MODE_LINEAR, &texture[p])) {
+      GST_ERROR_OBJECT (self, "Couldn't get Lanczos intermediate texture %u", p);
+      CuStreamSynchronize (stream_handle);
+      return FALSE;
+    }
+  }
+
+  *prescaled = TRUE;
+  return TRUE;
+}
+
 /**
  * gst_cuda_converter_convert_frame:
  * @convert: a #GstCudaConverter
@@ -2196,10 +3410,9 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
     height = (gint) (y2 - y1);
   }
 
-  gpointer args[] = { &texture[0], &texture[1], &texture[2], &texture[3],
-    &dst[0], &dst[1], &dst[2], &dst[3], &stride[0], &stride[1],
-    priv->const_buf, &off_x, &off_y
-  };
+  ConstBuffer launch_const_buf;
+  ConstBuffer *const_buf_ptr = priv->const_buf;
+  gboolean lanczos_prescaled = FALSE;
 
   cmem = (GstCudaMemory *) gst_buffer_peek_memory (src_frame->buffer, 0);
   g_return_val_if_fail (gst_is_cuda_memory (GST_MEMORY_CAST (cmem)), FALSE);
@@ -2236,7 +3449,31 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
     priv->update_const_buf = FALSE;
   }
 
-  if (priv->unpack_func) {
+  if (priv->resampler_method == GST_VIDEO_RESAMPLER_METHOD_LANCZOS) {
+    gboolean handled = FALSE;
+    if (!gst_cuda_converter_try_lanczos_direct (converter, src_frame, dst_frame,
+            cmem, stream, &handled))
+      goto out;
+    if (handled) {
+      ret = TRUE;
+      goto out;
+    }
+
+    if (!gst_cuda_converter_try_lanczos_prescale (converter, src_frame, cmem,
+            stream, texture, &lanczos_prescaled))
+      goto out;
+
+    if (lanczos_prescaled) {
+      launch_const_buf = *priv->const_buf;
+      gst_cuda_converter_fill_transform (&launch_const_buf,
+          priv->video_direction, 1.0f, 1.0f, 0.0f, 0.0f);
+      const_buf_ptr = &launch_const_buf;
+    }
+  }
+
+  if (lanczos_prescaled) {
+    /* Textures are already bound from priv->lanczos_tmp_mem */
+  } else if (priv->unpack_func) {
     if (!priv->fallback_mem) {
       gst_video_info_set_format (&priv->texture_info,
           GST_VIDEO_INFO_FORMAT (&priv->texture_info), cmem->info.width,
@@ -2313,12 +3550,21 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
   if (GST_VIDEO_FRAME_N_PLANES (dst_frame) > 1)
     stride[1] = GST_VIDEO_FRAME_PLANE_STRIDE (dst_frame, 1);
 
-  cuda_ret = CuLaunchKernel (priv->main_func, DIV_UP (width, CUDA_BLOCK_X),
-      DIV_UP (height, CUDA_BLOCK_Y), 1, CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0,
-      stream_handle, args, nullptr);
+  {
+    gpointer args[] = { &texture[0], &texture[1], &texture[2], &texture[3],
+      &dst[0], &dst[1], &dst[2], &dst[3], &stride[0], &stride[1],
+      const_buf_ptr, &off_x, &off_y
+    };
+
+    cuda_ret = CuLaunchKernel (priv->main_func, DIV_UP (width, CUDA_BLOCK_X),
+        DIV_UP (height, CUDA_BLOCK_Y), 1, CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0,
+        stream_handle, args, nullptr);
+  }
 
   if (!gst_cuda_result (cuda_ret)) {
     GST_ERROR_OBJECT (converter, "Couldn't convert frame");
+    if (lanczos_prescaled)
+      CuStreamSynchronize (stream_handle);
     goto out;
   }
 
