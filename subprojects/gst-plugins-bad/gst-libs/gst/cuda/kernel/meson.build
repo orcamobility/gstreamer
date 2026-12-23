@@ -1,5 +1,6 @@
 conv_source = files('gstcudaconverter.cu')
 conv_comm_source = files('gstcudaconverter-unpack.cu')
+conv_lanczos_source = files('gstcudaconverter-lanczos.cu')
 
 conv_input_formats = [
   'I420',
@@ -85,6 +86,13 @@ endforeach
 ptx_name = 'GstCudaConverterUnpack.ptx'
 compiled_kernel = custom_target(ptx_name,
     input : conv_comm_source,
+    output : ptx_name,
+    command : [nvcc] + opt_common + ['@INPUT@'])
+conv_precompiled += [compiled_kernel]
+
+ptx_name = 'GstCudaConverterLanczos.ptx'
+compiled_kernel = custom_target(ptx_name,
+    input : conv_lanczos_source,
     output : ptx_name,
     command : [nvcc] + opt_common + ['@INPUT@'])
 conv_precompiled += [compiled_kernel]
