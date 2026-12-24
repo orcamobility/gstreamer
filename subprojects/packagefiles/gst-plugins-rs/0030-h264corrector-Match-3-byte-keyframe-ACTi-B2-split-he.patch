@@ -1,0 +1,69 @@
+From 803753ddb2679540255800412ed18ac065b4cb45 Mon Sep 17 00:00:00 2001
+From: Nirbheek Chauhan <nirbheek.chauhan@coram.ai>
+Date: Thu, 24 Dec 2026 20:17:49 +0530
+Subject: [PATCH] h264corrector: Match 3-byte keyframe ACTi B2 split heads
+
+A 3-byte start-code split on a keyframe (I-frame) ACTi B2 trailer produces
+a 3-byte head [0xb2, 0x05, 0x01] (e.g. TRAILER[3..6]), where byte 2 is the
+keyframe flag (0x00 for P-frames, 0x01 for keyframes). Also keep the same
+video type byte set (0x01 | 0x04 | 0x05) as matches_acti_b2_nal().
+---
+ video/h264/src/corrector/imp.rs | 5 ++++-
+ video/h264/tests/corrector.rs   | 9 ++++++++-
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index af28d3639..8184f0210 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -348,7 +348,10 @@ fn matches_acti_b2_nal(nal: &[u8]) -> bool {
+ // 3- or 4-byte start code with the preceding zeros, splitting the B2
+ // trailer into two NAL units.
+ fn matches_acti_b2_split_head(nal: &[u8]) -> bool {
+-    matches!(nal, [0xb2, 0x05] | [0xb2, 0x05, 0x00])
++    matches!(
++        nal,
++        [0xb2, 0x01 | 0x04 | 0x05] | [0xb2, 0x01 | 0x04 | 0x05, 0x00 | 0x01]
++    )
+ }
+ 
+ fn matches_acti_b2_split_tail(nal: &[u8]) -> bool {
+diff --git a/video/h264/tests/corrector.rs b/video/h264/tests/corrector.rs
+index 2c47687bd..ce4146ce9 100644
+--- a/video/h264/tests/corrector.rs
++++ b/video/h264/tests/corrector.rs
+@@ -571,9 +571,13 @@ fn drops_split_acti_b2_trailer_nals() {
+         0x4c, 0x0e, 0x00, 0x07, 0xb1, 0x84, 0x25, 0x6b, 0xea, 0x26, 0x0e, 0x00, 0x00, 0x00, 0x00,
+         0x00, 0x00, 0x00, 0x00, 0x00,
+     ];
+-    // 3-byte-start-code split: 3-byte head (b2 05 00) + 35-byte tail.
++    // 3-byte-start-code splits: 3-byte head (b2 05 00 for P-frames, b2 05 01
++    // for keyframes, or mislabeled video types) + 35-byte tail.
+     let head_3: &[u8] = &[0xb2, 0x05, 0x00];
+     let tail_3 = tail_4;
++    let head_3_keyframe = &TRAILER[3..6];
++    let tail_keyframe = &TRAILER[9..];
++    let head_3_mislabeled: &[u8] = &[0xb2, 0x04, 0x01];
+     // Tail whose first byte is 0x67 (frame size 0x6701 = 26369 B) must still
+     // be dropped so it is not misinterpreted as an SPS.
+     let mut tail_sps_byte = tail_4.to_vec();
+@@ -582,6 +586,8 @@ fn drops_split_acti_b2_trailer_nals() {
+     for (head, tail) in [
+         (head_4, tail_4),
+         (head_3, tail_3),
++        (head_3_keyframe, tail_keyframe),
++        (head_3_mislabeled, tail_keyframe),
+         (head_4, tail_sps_byte.as_slice()),
+     ] {
+         for start_code in [&[0, 0, 1][..], &[0, 0, 0, 1][..]] {
+@@ -679,6 +685,7 @@ fn drops_split_acti_b2_trailer_nals() {
+         for split_au in [
+             avc_au(length_size, &[sps, idr, head_4, tail_4]),
+             avc_au(length_size, &[sps, idr, head_3, tail_3]),
++            avc_au(length_size, &[sps, idr, head_3_keyframe, tail_keyframe]),
+         ] {
+             let expected = avc_au(length_size, &[sps, idr]);
+             for stream_format in ["avc", "avc3"] {
+-- 
+2.50.1 (Apple Git-155)
+
