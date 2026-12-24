@@ -223,11 +223,16 @@ struct GstNvJpegEncPrivate
   bool launch_kernel = false;
 
   CUdeviceptr uv[2] = { 0, };
-  gint pitch = 0;
   gsize uv_alloc_size = 0;
+
+  CUdeviceptr align_scratch[3] = { 0, };
+  gsize align_alloc_size[3] = { 0, };
 
   GstVideoInfo info;
   GstVideoInfo pool_info;
+  GstVideoCodecState *input_state = nullptr;
+  gint output_width = 0;
+  gint output_height = 0;
   GstBufferPool *pool = nullptr;
   GstBuffer *fallback_buf = nullptr;
 
@@ -583,6 +588,18 @@ gst_nv_jpeg_enc_reset (GstNvJpegEnc * self)
       }
     }
 
+    for (guint i = 0; i < G_N_ELEMENTS (priv->align_scratch); i++) {
+      if (priv->align_scratch[i]) {
+        if (priv->use_stream_ordered) {
+          CuMemFreeAsync (priv->align_scratch[i], stream);
+          need_sync = TRUE;
+        } else {
+          CuMemFree (priv->align_scratch[i]);
+        }
+        priv->align_scratch[i] = 0;
+      }
+    }
+
     if (need_sync)
       CuStreamSynchronize (stream);
 
@@ -594,7 +611,10 @@ gst_nv_jpeg_enc_reset (GstNvJpegEnc * self)
   priv->handle = nullptr;
   priv->active_subsampling = NVJPEG_CSS_UNKNOWN;
   priv->uv_alloc_size = 0;
-  priv->pitch = 0;
+  for (guint i = 0; i < G_N_ELEMENTS (priv->align_scratch); i++) {
+    priv->align_scratch[i] = 0;
+    priv->align_alloc_size[i] = 0;
+  }
   priv->launch_kernel = false;
 
   gst_clear_buffer (&priv->fallback_buf);
@@ -613,6 +633,9 @@ gst_nv_jpeg_enc_stop (GstVideoEncoder * encoder)
   auto klass = GST_NV_JPEG_ENC_GET_CLASS (self);
 
   gst_nv_jpeg_enc_reset (self);
+  g_clear_pointer (&priv->input_state, gst_video_codec_state_unref);
+  priv->output_width = 0;
+  priv->output_height = 0;
   if (priv->context && priv->module) {
     gst_cuda_context_push (priv->context);
     if (priv->module) {
@@ -700,20 +723,8 @@ gst_nv_jpeg_enc_propose_allocation (GstVideoEncoder * encoder, GstQuery * query)
   gboolean use_cuda_pool = FALSE;
 
   gst_query_parse_allocation (query, &caps, NULL);
-  if (!caps) {
-    GST_WARNING_OBJECT (self, "null caps in query");
-    return FALSE;
-  }
-
-  if (klass->autogpu) {
-    /* Use upstream pool in case of auto select mode. We don't know which
-     * GPU to use at this moment */
-    gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, nullptr);
-    return TRUE;
-  }
-
-  if (!gst_video_info_from_caps (&info, caps)) {
-    GST_WARNING_OBJECT (self, "Failed to convert caps into info");
+  if (!caps || gst_caps_is_empty (caps)) {
+    GST_WARNING_OBJECT (self, "null or empty caps in query");
     return FALSE;
   }
 
@@ -722,6 +733,22 @@ gst_nv_jpeg_enc_propose_allocation (GstVideoEncoder * encoder, GstQuery * query)
           GST_CAPS_FEATURE_MEMORY_CUDA_MEMORY)) {
     GST_DEBUG_OBJECT (self, "Upstream support CUDA memory");
     use_cuda_pool = TRUE;
+  }
+
+  if (klass->autogpu) {
+    /* Use upstream pool in case of auto select mode. We don't know which
+     * GPU to use at this moment */
+    gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, nullptr);
+    if (use_cuda_pool) {
+      gst_query_add_allocation_meta (query, GST_VIDEO_CROP_META_API_TYPE,
+          nullptr);
+    }
+    return TRUE;
+  }
+
+  if (!gst_video_info_from_caps (&info, caps)) {
+    GST_WARNING_OBJECT (self, "Failed to convert caps into info");
+    return FALSE;
   }
 
   if (use_cuda_pool)
@@ -756,6 +783,10 @@ gst_nv_jpeg_enc_propose_allocation (GstVideoEncoder * encoder, GstQuery * query)
 
   gst_query_add_allocation_pool (query, pool, size, 0, 0);
   gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, nullptr);
+  if (use_cuda_pool) {
+    gst_query_add_allocation_meta (query, GST_VIDEO_CROP_META_API_TYPE,
+        nullptr);
+  }
   gst_object_unref (pool);
 
   return TRUE;
@@ -773,7 +804,6 @@ gst_nv_jpeg_enc_ensure_uv_scratch (GstNvJpegEnc * self, gint uv_width,
   gsize pitch = GST_ROUND_UP_16 ((gsize) uv_width);
   gsize needed = pitch * (gsize) uv_height;
   if (priv->uv[0] && priv->uv[1] && needed <= priv->uv_alloc_size) {
-    priv->pitch = (gint) pitch;
     *out_pitch = (gint) pitch;
     return TRUE;
   }
@@ -823,7 +853,6 @@ gst_nv_jpeg_enc_ensure_uv_scratch (GstNvJpegEnc * self, gint uv_width,
   }
 
   priv->uv_alloc_size = needed;
-  priv->pitch = (gint) pitch;
   *out_pitch = (gint) pitch;
 
   return TRUE;
@@ -1018,6 +1047,10 @@ gst_nv_jpeg_enc_set_format (GstVideoEncoder * encoder,
   auto priv = self->priv;
 
   priv->info = state->info;
+  g_clear_pointer (&priv->input_state, gst_video_codec_state_unref);
+  priv->input_state = gst_video_codec_state_ref (state);
+  priv->output_width = priv->info.width;
+  priv->output_height = priv->info.height;
   priv->need_reconfig = true;
 
   auto caps = gst_caps_new_empty_simple ("image/jpeg");
@@ -1102,9 +1135,65 @@ gst_nv_jpeg_enc_upload (GstNvJpegEnc * self, GstBuffer * buffer)
 #define CUDA_BLOCK_Y 16
 #define DIV_UP(size,block) (((size) + ((block) - 1)) / (block))
 
+/* Caller should push context. Copies an unaligned cropped plane into a
+ * high-water-mark aligned scratch buffer when its device pointer or pitch
+ * does not meet nvjpegEncodeYUV's 8-byte alignment requirement. */
+static gboolean
+gst_nv_jpeg_enc_align_plane (GstNvJpegEnc * self, guint plane_idx,
+    unsigned char **io_ptr, size_t *io_pitch, gint width, gint height)
+{
+  if (((guintptr) (*io_ptr) & 7) == 0 && (*io_pitch & 7) == 0)
+    return TRUE;
+
+  auto priv = self->priv;
+  auto stream = gst_cuda_stream_get_handle (priv->stream);
+  gsize dst_pitch = GST_ROUND_UP_16 ((gsize) width);
+  gsize needed = dst_pitch * (gsize) height;
+
+  if (!priv->align_scratch[plane_idx] ||
+      needed > priv->align_alloc_size[plane_idx]) {
+    if (priv->align_scratch[plane_idx]) {
+      if (priv->use_stream_ordered) {
+        CuMemFreeAsync (priv->align_scratch[plane_idx], stream);
+      } else {
+        CuMemFree (priv->align_scratch[plane_idx]);
+      }
+      priv->align_scratch[plane_idx] = 0;
+      priv->align_alloc_size[plane_idx] = 0;
+    }
+
+    CUresult ret = priv->use_stream_ordered
+        ? CuMemAllocAsync (&priv->align_scratch[plane_idx], needed, stream)
+        : CuMemAlloc (&priv->align_scratch[plane_idx], needed);
+    if (!gst_cuda_result (ret)) {
+      GST_ERROR_OBJECT (self, "Couldn't allocate aligned plane scratch");
+      return FALSE;
+    }
+    priv->align_alloc_size[plane_idx] = needed;
+  }
+
+  CUDA_MEMCPY2D cp = { };
+  cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+  cp.srcDevice = (CUdeviceptr) (*io_ptr);
+  cp.srcPitch = *io_pitch;
+  cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+  cp.dstDevice = priv->align_scratch[plane_idx];
+  cp.dstPitch = dst_pitch;
+  cp.WidthInBytes = (size_t) width;
+  cp.Height = (size_t) height;
+  if (!gst_cuda_result (CuMemcpy2DAsync (&cp, stream))) {
+    GST_ERROR_OBJECT (self, "Couldn't align cropped plane %u", plane_idx);
+    return FALSE;
+  }
+
+  *io_ptr = (unsigned char *) priv->align_scratch[plane_idx];
+  *io_pitch = dst_pitch;
+  return TRUE;
+}
+
 static gboolean
 gst_nv_jpeg_enc_fill_source (GstNvJpegEnc * self, GstBuffer * buffer,
-    nvjpegImage_t * source)
+    nvjpegImage_t * source, gint * out_width, gint * out_height)
 {
   auto priv = self->priv;
   auto upload = gst_nv_jpeg_enc_upload (self, buffer);
@@ -1118,18 +1207,56 @@ gst_nv_jpeg_enc_fill_source (GstNvJpegEnc * self, GstBuffer * buffer,
     return FALSE;
   }
 
+  guint frame_w = GST_VIDEO_FRAME_WIDTH (&frame);
+  guint frame_h = GST_VIDEO_FRAME_HEIGHT (&frame);
+  gint crop_x = 0;
+  gint crop_y = 0;
+  gint crop_w = priv->info.width;
+  gint crop_h = priv->info.height;
+  auto crop = gst_buffer_get_video_crop_meta (buffer);
+  if (crop) {
+    guint cx = MIN (crop->x, frame_w);
+    guint cy = MIN (crop->y, frame_h);
+    if (priv->subsampling == NVJPEG_CSS_420) {
+      cx &= ~1u;
+      cy &= ~1u;
+    } else if (priv->subsampling == NVJPEG_CSS_422) {
+      cx &= ~1u;
+    }
+    guint cw = MIN (crop->width, frame_w - cx);
+    guint ch = MIN (crop->height, frame_h - cy);
+    if (cw == 0 || ch == 0) {
+      GST_ERROR_OBJECT (self, "Degenerate crop region %ux%u at (%u,%u)",
+          cw, ch, cx, cy);
+      gst_video_frame_unmap (&frame);
+      return FALSE;
+    }
+    crop_x = (gint) cx;
+    crop_y = (gint) cy;
+    crop_w = (gint) cw;
+    crop_h = (gint) ch;
+  }
+
   if (priv->launch_kernel) {
-    gint width = (priv->info.width + 1) / 2;
-    gint height = (priv->info.height + 1) / 2;
+    gint uv_w = (crop_w + 1) / 2;
+    gint uv_h = (crop_h + 1) / 2;
+    gint out_stride = 0;
+    if (!gst_nv_jpeg_enc_ensure_uv_scratch (self, uv_w, uv_h, &out_stride)) {
+      gst_video_frame_unmap (&frame);
+      return FALSE;
+    }
+
     gint in_stride = GST_VIDEO_FRAME_PLANE_STRIDE (&frame, 1);
-    CUdeviceptr in_uv = (CUdeviceptr) GST_VIDEO_FRAME_PLANE_DATA (&frame, 1);
+    CUdeviceptr in_uv = (CUdeviceptr) (
+        (guint8 *) GST_VIDEO_FRAME_PLANE_DATA (&frame, 1) +
+        (gsize) (crop_y / 2) * in_stride + crop_x);
     gpointer args[] = { &in_uv, &in_stride, &priv->uv[0], &priv->uv[1],
-      &width, &height, &priv->pitch
+      &uv_w, &uv_h, &out_stride
     };
 
     auto stream = gst_cuda_stream_get_handle (priv->stream);
-    auto ret = CuLaunchKernel (priv->kernel_func, DIV_UP (width, CUDA_BLOCK_X),
-        DIV_UP (height, CUDA_BLOCK_Y), 1, CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0,
+    auto ret = CuLaunchKernel (priv->kernel_func, DIV_UP (uv_w, CUDA_BLOCK_X),
+        DIV_UP (uv_h, CUDA_BLOCK_Y), 1, CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0,
         stream, args, nullptr);
     if (!gst_cuda_result (ret)) {
       GST_ERROR_OBJECT (self, "Couldn't launch kernel");
@@ -1137,22 +1264,44 @@ gst_nv_jpeg_enc_fill_source (GstNvJpegEnc * self, GstBuffer * buffer,
       return FALSE;
     }
 
+    gint y_stride = GST_VIDEO_FRAME_PLANE_STRIDE (&frame, 0);
     source->channel[0] = (unsigned char *)
-        GST_VIDEO_FRAME_PLANE_DATA (&frame, 0);
-    source->pitch[0] = GST_VIDEO_FRAME_PLANE_STRIDE (&frame, 0);
+    GST_VIDEO_FRAME_PLANE_DATA (&frame, 0) + (gsize) crop_y *y_stride + crop_x;
+    source->pitch[0] = y_stride;
+    if (!gst_nv_jpeg_enc_align_plane (self, 0, &source->channel[0],
+            &source->pitch[0], crop_w, crop_h)) {
+      gst_video_frame_unmap (&frame);
+      return FALSE;
+    }
 
     source->channel[1] = (unsigned char *) priv->uv[0];
     source->channel[2] = (unsigned char *) priv->uv[1];
-    source->pitch[1] = source->pitch[2] = priv->pitch;
+    source->pitch[1] = source->pitch[2] = out_stride;
   } else {
+    gint h_shift = (priv->subsampling == NVJPEG_CSS_420 ||
+        priv->subsampling == NVJPEG_CSS_422) ? 1 : 0;
+    gint v_shift = (priv->subsampling == NVJPEG_CSS_420) ? 1 : 0;
     for (guint i = 0; i < GST_VIDEO_FRAME_N_PLANES (&frame); i++) {
+      gint stride = GST_VIDEO_FRAME_PLANE_STRIDE (&frame, i);
+      gint px = (i == 0) ? crop_x : (crop_x >> h_shift);
+      gint py = (i == 0) ? crop_y : (crop_y >> v_shift);
+      gint pw = (i == 0) ? crop_w : ((crop_w + h_shift) >> h_shift);
+      gint ph = (i == 0) ? crop_h : ((crop_h + v_shift) >> v_shift);
       source->channel[i] = (unsigned char *)
-          GST_VIDEO_FRAME_PLANE_DATA (&frame, i);
-      source->pitch[i] = GST_VIDEO_FRAME_PLANE_STRIDE (&frame, i);
+      GST_VIDEO_FRAME_PLANE_DATA (&frame, i) + (gsize) py *stride + px;
+      source->pitch[i] = stride;
+      if (!gst_nv_jpeg_enc_align_plane (self, i, &source->channel[i],
+              &source->pitch[i], pw, ph)) {
+        gst_video_frame_unmap (&frame);
+        return FALSE;
+      }
     }
   }
 
   gst_video_frame_unmap (&frame);
+
+  *out_width = crop_w;
+  *out_height = crop_h;
 
   return TRUE;
 }
@@ -1194,7 +1343,10 @@ gst_nv_jpeg_enc_handle_frame (GstVideoEncoder * encoder,
   }
 
   nvjpegImage_t source = { };
-  if (!gst_nv_jpeg_enc_fill_source (self, frame->input_buffer, &source)) {
+  gint encode_width = priv->info.width;
+  gint encode_height = priv->info.height;
+  if (!gst_nv_jpeg_enc_fill_source (self, frame->input_buffer, &source,
+          &encode_width, &encode_height)) {
     GST_ERROR_OBJECT (self, "Couldn't fill source struct");
     gst_cuda_context_pop (nullptr);
     gst_video_encoder_finish_frame (encoder, frame);
@@ -1203,7 +1355,7 @@ gst_nv_jpeg_enc_handle_frame (GstVideoEncoder * encoder,
   }
 
   auto ret = g_vtable.NvjpegEncodeYUV (priv->handle, priv->state, priv->params,
-      &source, priv->subsampling, priv->info.width, priv->info.height, stream);
+      &source, priv->subsampling, encode_width, encode_height, stream);
   if (ret != NVJPEG_STATUS_SUCCESS) {
     GST_ERROR_OBJECT (self, "nvjpegEncodeYUV failed, ret: %d", ret);
     gst_cuda_context_pop (nullptr);
@@ -1238,6 +1390,18 @@ gst_nv_jpeg_enc_handle_frame (GstVideoEncoder * encoder,
     gst_buffer_unref (outbuf);
     gst_video_encoder_finish_frame (encoder, frame);
     return GST_FLOW_ERROR;
+  }
+
+  if (encode_width != priv->output_width ||
+      encode_height != priv->output_height) {
+    auto caps = gst_caps_new_empty_simple ("image/jpeg");
+    auto output_state = gst_video_encoder_set_output_state (encoder, caps,
+        priv->input_state);
+    output_state->info.width = encode_width;
+    output_state->info.height = encode_height;
+    gst_video_codec_state_unref (output_state);
+    priv->output_width = encode_width;
+    priv->output_height = encode_height;
   }
 
   frame->output_buffer = outbuf;
