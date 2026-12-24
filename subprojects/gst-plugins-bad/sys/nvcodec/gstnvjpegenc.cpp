@@ -1119,32 +1119,18 @@ gst_nv_jpeg_enc_fill_source (GstNvJpegEnc * self, GstBuffer * buffer,
   }
 
   if (priv->launch_kernel) {
-    CUtexObject texture;
-    auto cmem = (GstCudaMemory *) gst_buffer_peek_memory (upload, 0);
-    if (!gst_cuda_memory_get_texture (cmem,
-            1, CU_TR_FILTER_MODE_POINT, &texture)) {
-      GST_ERROR_OBJECT (self, "Couldn't get texture");
-      gst_video_frame_unmap (&frame);
-      return FALSE;
-    }
-
-    gint width = priv->info.width / 2;
-    gint height = priv->info.height / 2;
-    gpointer args[] = { &texture, &priv->uv[0], &priv->uv[1], &width, &height,
-      &priv->pitch
+    gint width = (priv->info.width + 1) / 2;
+    gint height = (priv->info.height + 1) / 2;
+    gint in_stride = GST_VIDEO_FRAME_PLANE_STRIDE (&frame, 1);
+    CUdeviceptr in_uv = (CUdeviceptr) GST_VIDEO_FRAME_PLANE_DATA (&frame, 1);
+    gpointer args[] = { &in_uv, &in_stride, &priv->uv[0], &priv->uv[1],
+      &width, &height, &priv->pitch
     };
-
-    if (!gst_cuda_context_push (priv->context)) {
-      GST_ERROR_OBJECT (self, "Couldn't push context");
-      gst_video_frame_unmap (&frame);
-      return FALSE;
-    }
 
     auto stream = gst_cuda_stream_get_handle (priv->stream);
     auto ret = CuLaunchKernel (priv->kernel_func, DIV_UP (width, CUDA_BLOCK_X),
         DIV_UP (height, CUDA_BLOCK_Y), 1, CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0,
         stream, args, nullptr);
-    gst_cuda_context_pop (nullptr);
     if (!gst_cuda_result (ret)) {
       GST_ERROR_OBJECT (self, "Couldn't launch kernel");
       gst_video_frame_unmap (&frame);
