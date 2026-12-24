@@ -1,0 +1,162 @@
+From 8872c150262e21465c4c8264340be32eec8ba02d Mon Sep 17 00:00:00 2001
+From: Seungha Yang <seungha@centricular.com>
+Date: Mon, 21 Dec 2026 13:37:52 +0900
+Subject: [PATCH] h264corrector: Avoid setting DISCONT when stripping NALs
+
+basetransform sets DISCONT on the next buffer when a buffer is
+dropped, which may confuse downstream elements. Return NoOutput
+instead when stripping an entire buffer.
+---
+ video/h264/src/corrector/imp.rs | 65 +++++++++++----------------------
+ 1 file changed, 21 insertions(+), 44 deletions(-)
+
+diff --git a/video/h264/src/corrector/imp.rs b/video/h264/src/corrector/imp.rs
+index 5f9be3b16..fa42c1b3f 100644
+--- a/video/h264/src/corrector/imp.rs
++++ b/video/h264/src/corrector/imp.rs
+@@ -10,7 +10,7 @@ use std::{ops::Range, sync::LazyLock};
+ 
+ use atomic_refcell::AtomicRefCell;
+ use gst::{glib, subclass::prelude::*};
+-use gst_base::subclass::prelude::*;
++use gst_base::subclass::{base_transform::GenerateOutputSuccess, prelude::*};
+ 
+ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
+     gst::DebugCategory::new(
+@@ -58,7 +58,6 @@ impl PendingActiB2 {
+ struct State {
+     stream_format: StreamFormat,
+     pending_acti_b2: Option<PendingActiB2>,
+-    pending_discont: bool,
+ }
+ 
+ #[derive(Default)]
+@@ -220,12 +219,11 @@ impl BaseTransformImpl for H264Corrector {
+ 
+     fn sink_event(&self, event: gst::Event) -> bool {
+         match event.view() {
+-            gst::EventView::FlushStop(_) | gst::EventView::StreamStart(_) => {
+-                let mut state = self.state.borrow_mut();
+-                state.pending_acti_b2 = None;
+-                state.pending_discont = false;
+-            }
+-            gst::EventView::Segment(_) | gst::EventView::Gap(_) | gst::EventView::Eos(_) => {
++            gst::EventView::FlushStop(_)
++            | gst::EventView::StreamStart(_)
++            | gst::EventView::Segment(_)
++            | gst::EventView::Gap(_)
++            | gst::EventView::Eos(_) => {
+                 self.state.borrow_mut().pending_acti_b2 = None;
+             }
+             _ => (),
+@@ -233,26 +231,23 @@ impl BaseTransformImpl for H264Corrector {
+         self.parent_sink_event(event)
+     }
+ 
++    fn generate_output(&self) -> Result<GenerateOutputSuccess, gst::FlowError> {
++        // Removing a malformed NAL should not introduce a discontinuity.
++        match self.parent_generate_output()? {
++            GenerateOutputSuccess::Dropped => Ok(GenerateOutputSuccess::NoOutput),
++            res => Ok(res),
++        }
++    }
++
+     fn transform_ip(
+         &self,
+         buffer: &mut gst::BufferRef,
+     ) -> Result<gst::FlowSuccess, gst::FlowError> {
+         let is_discont = buffer.flags().contains(gst::BufferFlags::DISCONT);
+         let pts = buffer.pts();
+-        let (stream_format, pending_acti_b2, pending_discont) = {
++        let (stream_format, pending_acti_b2) = {
+             let mut state = self.state.borrow_mut();
+-            (
+-                state.stream_format,
+-                state.pending_acti_b2.take(),
+-                state.pending_discont,
+-            )
+-        };
+-
+-        let drop_buffer = |this: &Self| -> Result<gst::FlowSuccess, gst::FlowError> {
+-            if is_discont || pending_discont {
+-                this.state.borrow_mut().pending_discont = true;
+-            }
+-            Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED)
++            (state.stream_format, state.pending_acti_b2.take())
+         };
+ 
+         let trailers = {
+@@ -271,7 +266,7 @@ impl BaseTransformImpl for H264Corrector {
+                         imp = self,
+                         "Dropping trailing fragment of split ACTi B2 trailer"
+                     );
+-                    return drop_buffer(self);
++                    return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
+                 }
+                 if matches_acti_b2_split_head(nal) {
+                     self.state.borrow_mut().pending_acti_b2 =
+@@ -281,28 +276,18 @@ impl BaseTransformImpl for H264Corrector {
+                         imp = self,
+                         "Dropping leading fragment of split ACTi B2 trailer"
+                     );
+-                    return drop_buffer(self);
++                    return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
+                 }
+             }
+             find_trailers(stream_format, data)
+         };
+ 
+         let Some(trailers) = trailers else {
+-            if pending_discont {
+-                self.state.borrow_mut().pending_discont = false;
+-                buffer.set_flags(gst::BufferFlags::DISCONT);
+-            }
+             return Ok(gst::FlowSuccess::Ok);
+         };
+ 
+         match trailers.as_slice() {
+-            [] => {
+-                if pending_discont {
+-                    self.state.borrow_mut().pending_discont = false;
+-                    buffer.set_flags(gst::BufferFlags::DISCONT);
+-                }
+-                return Ok(gst::FlowSuccess::Ok);
+-            }
++            [] => return Ok(gst::FlowSuccess::Ok),
+             [trailer] if trailer.avc_length.is_none() && trailer.range.end == buffer.size() => {
+                 gst::debug!(
+                     CAT,
+@@ -311,13 +296,9 @@ impl BaseTransformImpl for H264Corrector {
+                     trailer.kind.as_str()
+                 );
+                 if trailer.range.start == 0 {
+-                    return drop_buffer(self);
++                    return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
+                 }
+                 buffer.set_size(trailer.range.start);
+-                if pending_discont {
+-                    self.state.borrow_mut().pending_discont = false;
+-                    buffer.set_flags(gst::BufferFlags::DISCONT);
+-                }
+                 return Ok(gst::FlowSuccess::Ok);
+             }
+             _ => (),
+@@ -355,14 +336,10 @@ impl BaseTransformImpl for H264Corrector {
+         };
+ 
+         if size == 0 {
+-            return drop_buffer(self);
++            return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
+         }
+ 
+         buffer.set_size(size);
+-        if pending_discont {
+-            self.state.borrow_mut().pending_discont = false;
+-            buffer.set_flags(gst::BufferFlags::DISCONT);
+-        }
+ 
+         Ok(gst::FlowSuccess::Ok)
+     }
+-- 
+GitLab
+
