@@ -241,6 +241,11 @@ gst_nv_decoder_open (GstNvDecoder * decoder, GstElement * element)
 
   gst_clear_cuda_stream (&decoder->stream);
   decoder->stream = gst_cuda_stream_new (decoder->context);
+  if (!decoder->stream) {
+    GST_ERROR_OBJECT (element, "Couldn't create CUDA stream");
+    gst_clear_object (&decoder->context);
+    return FALSE;
+  }
 
   return TRUE;
 }
@@ -891,8 +896,7 @@ gst_nv_decoder_copy_frame_to_cuda (GstNvDecoder * decoder,
   }
 
   /* Don't sync if we are using downstream memory's stream */
-  if (!stream ||
-      gst_cuda_memory_get_stream (GST_CUDA_MEMORY_CAST (mem)) != stream)
+  if (gst_cuda_memory_get_stream (GST_CUDA_MEMORY_CAST (mem)) != stream)
     gst_cuda_result (CuStreamSynchronize (stream_handle));
   else
     GST_MINI_OBJECT_FLAG_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC);
@@ -946,8 +950,7 @@ gst_nv_decoder_output_picture (GstNvDecoder * decoder,
   }
 
   /* Allocating the output buffer may renegotiate and replace the stream. */
-  if (decoder->stream)
-    stream = gst_cuda_stream_ref (decoder->stream);
+  stream = gst_cuda_stream_ref (decoder->stream);
 
   ret = gst_nv_dec_object_map_surface (decoder->object, surface, stream);
   if (ret != GST_FLOW_OK) {
@@ -994,9 +997,7 @@ gst_nv_decoder_output_picture (GstNvDecoder * decoder,
     gst_cuda_context_pop (nullptr);
 
     GST_MINI_OBJECT_FLAG_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_DOWNLOAD);
-
-    if (stream)
-      GST_MINI_OBJECT_FLAG_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC);
+    GST_MINI_OBJECT_FLAG_SET (mem, GST_CUDA_MEMORY_TRANSFER_NEED_SYNC);
 
     buf = gst_buffer_new ();
     cmem = GST_CUDA_MEMORY_CAST (mem);
@@ -2132,7 +2133,7 @@ gst_nv_decoder_ensure_cuda_pool (GstNvDecoder * decoder, GstQuery * query)
     GST_DEBUG_OBJECT (decoder, "Downstream CUDA stream is available");
     gst_clear_cuda_stream (&decoder->stream);
     decoder->stream = stream;
-  } else if (decoder->stream) {
+  } else {
     GST_DEBUG_OBJECT (decoder,
         "Downstream CUDA stream is not available, use ours");
     gst_buffer_pool_config_set_cuda_stream (config, decoder->stream);
