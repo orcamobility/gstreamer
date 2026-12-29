@@ -2493,18 +2493,21 @@ gst_h264_decoder_process_sps (GstH264Decoder * self, GstH264SPS * sps)
   width_mb = sps->width / 16;
   height_mb = sps->height / 16;
 
-  if (width_mb <= 0 || height_mb <= 0) {
-    GST_WARNING_OBJECT (self, "Invalid SPS dimensions %dx%d", sps->width,
-        sps->height);
+  if (width_mb <= 0 || height_mb <= 0 ||
+      (sps->frame_cropping_flag &&
+          (sps->crop_rect_width <= 0 || sps->crop_rect_height <= 0))) {
+    GST_WARNING_OBJECT (self, "Invalid SPS dimensions %dx%d (crop %dx%d)",
+        sps->width, sps->height, sps->crop_rect_width, sps->crop_rect_height);
     return GST_FLOW_ERROR;
   }
 
-  max_dpb_frames = MIN (max_dpb_mbs / (width_mb * height_mb),
-      GST_H264_DPB_MAX_SIZE);
+  max_dpb_frames = (gint) CLAMP (max_dpb_mbs / ((gint64) width_mb * height_mb),
+      (gint64) 1, (gint64) GST_H264_DPB_MAX_SIZE);
 
   if (sps->vui_parameters_present_flag
       && sps->vui_parameters.bitstream_restriction_flag)
-    max_dpb_frames = MAX (1, sps->vui_parameters.max_dec_frame_buffering);
+    max_dpb_frames = (gint) CLAMP (sps->vui_parameters.max_dec_frame_buffering,
+        1U, (guint32) GST_H264_DPB_MAX_SIZE);
 
   /* Case 1) There might be some non-conforming streams that require more DPB
    * size than that of specified one by SPS
@@ -2513,14 +2516,17 @@ gst_h264_decoder_process_sps (GstH264Decoder * self, GstH264SPS * sps)
    * to be equal to MaxDpbFrames, then MaxDpbFrames can exceed num_ref_frames
    * See https://chromium-review.googlesource.com/c/chromium/src/+/760276/
    */
-  max_dpb_size = MAX (max_dpb_frames, sps->num_ref_frames);
-  if (max_dpb_size > GST_H264_DPB_MAX_SIZE) {
-    GST_WARNING_OBJECT (self, "Too large calculated DPB size %d", max_dpb_size);
+  if (sps->num_ref_frames > GST_H264_DPB_MAX_SIZE) {
+    GST_WARNING_OBJECT (self, "Too large num_ref_frames %u",
+        sps->num_ref_frames);
     max_dpb_size = GST_H264_DPB_MAX_SIZE;
+  } else {
+    max_dpb_size = MAX (max_dpb_frames, (gint) sps->num_ref_frames);
   }
 
   /* Safety, so that subclass don't need bound checking */
-  g_return_val_if_fail (max_dpb_size <= GST_H264_DPB_MAX_SIZE, GST_FLOW_ERROR);
+  g_return_val_if_fail (max_dpb_size >= 1 &&
+      max_dpb_size <= GST_H264_DPB_MAX_SIZE, GST_FLOW_ERROR);
 
   prev_max_dpb_size = gst_h264_dpb_get_max_num_frames (priv->dpb);
   prev_interlaced = gst_h264_dpb_get_interlaced (priv->dpb);
