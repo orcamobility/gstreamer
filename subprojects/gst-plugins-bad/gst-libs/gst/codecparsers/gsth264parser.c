@@ -2014,20 +2014,24 @@ gst_h264_parse_sps_data (NalReader * nr, GstH264SPS * sps)
   if (!sps->separate_colour_plane_flag)
     sps->chroma_array_type = sps->chroma_format_idc;
 
-  /* Calculate  width and height. The ue() values are unbounded, so
+  /* Calculate width and height. The ue() values are unbounded, so
    * compute in unsigned 64 bit arithmetic, which cannot overflow, and
-   * convert to gint only after the range checks. */
-  width = (guint64) (sps->pic_width_in_mbs_minus1 + 1) * 16;
-  height = (guint64) (sps->pic_height_in_map_units_minus1 + 1) * 16 *
+   * convert to gint only after the range checks.
+   *
+   * Per ITU-T H.264 Annex A (Table A-1, A.3.1, A.3.2), the highest level
+   * (Level 6.2) allows MaxFS = 139264 macroblocks, constraining both
+   * PicWidthInMbs and FrameHeightInMbs to <= sqrt(MaxFS * 8) = 1055
+   * macroblocks (16880 luma samples), matching H.265/H.266's 16888 limit.
+   * This also guarantees that callers multiplying dimensions or calling
+   * gst_video_info_set_format() cannot overflow 32-bit stride/size math. */
+  width = ((guint64) sps->pic_width_in_mbs_minus1 + 1) * 16;
+  height = ((guint64) sps->pic_height_in_map_units_minus1 + 1) * 16 *
       (2 - sps->frame_mbs_only_flag);
   GST_LOG ("initial width=%" G_GUINT64_FORMAT ", height=%" G_GUINT64_FORMAT,
       width, height);
-  /* Reject sizes whose product does not fit a gint as well: callers
-   * multiply the two dimensions as gint values. The product cannot
-   * overflow here, as the first two comparisons short-circuit for
-   * values larger than G_MAXINT. */
-  if (width > G_MAXINT || height > G_MAXINT || width * height > G_MAXINT) {
-    GST_WARNING ("invalid width/height in SPS");
+  if (width > 16880 || height > 16880) {
+    GST_WARNING ("invalid width/height %" G_GUINT64_FORMAT "x%"
+        G_GUINT64_FORMAT " in SPS", width, height);
     goto error;
   }
 
@@ -2038,27 +2042,25 @@ gst_h264_parse_sps_data (NalReader * nr, GstH264SPS * sps)
     const guint crop_unit_x = subwc[sps->chroma_format_idc];
     const guint crop_unit_y =
         subhc[sps->chroma_format_idc] * (2 - sps->frame_mbs_only_flag);
+    guint64 crop_w, crop_h;
 
-    /* A crop larger than the frame wraps around and is rejected by
-     * the same range check. */
-    width -= ((guint64) sps->frame_crop_left_offset +
+    crop_w = ((guint64) sps->frame_crop_left_offset +
         sps->frame_crop_right_offset) * crop_unit_x;
-    height -= ((guint64) sps->frame_crop_top_offset +
+    crop_h = ((guint64) sps->frame_crop_top_offset +
         sps->frame_crop_bottom_offset) * crop_unit_y;
 
-    if (width == 0 || width > G_MAXINT || height == 0 || height > G_MAXINT) {
+    if (crop_w >= width || crop_h >= height) {
       GST_WARNING ("invalid cropped width/height in SPS");
       goto error;
     }
 
-    sps->crop_rect_width = (gint) width;
-    sps->crop_rect_height = (gint) height;
+    sps->crop_rect_width = (gint) (width - crop_w);
+    sps->crop_rect_height = (gint) (height - crop_h);
     sps->crop_rect_x = sps->frame_crop_left_offset * crop_unit_x;
     sps->crop_rect_y = sps->frame_crop_top_offset * crop_unit_y;
 
-    GST_LOG ("crop_rectangle x=%u y=%u width=%" G_GUINT64_FORMAT
-        ", height=%" G_GUINT64_FORMAT, sps->crop_rect_x,
-        sps->crop_rect_y, width, height);
+    GST_LOG ("crop_rectangle x=%u y=%u width=%d, height=%d", sps->crop_rect_x,
+        sps->crop_rect_y, sps->crop_rect_width, sps->crop_rect_height);
   }
 
   sps->fps_num_removed = 0;

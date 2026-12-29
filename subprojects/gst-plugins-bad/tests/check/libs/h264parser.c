@@ -19,6 +19,7 @@
  * Boston, MA 02110-1301, USA.
  */
 #include <gst/check/gstcheck.h>
+#include <gst/codecparsers/gsth264bitwriter.h>
 #include <gst/codecparsers/gsth264parser.h>
 
 static guint8 slice_dpa[] = {
@@ -1277,6 +1278,102 @@ GST_START_TEST (test_h264_parse_sps_huge_width_height)
 
 GST_END_TEST;
 
+static GstH264ParserResult
+parse_synthetic_sps (const GstH264SPS * in_sps, GstH264SPS * out_sps)
+{
+  guint8 data[128];
+  guint size = sizeof (data);
+  GstH264NalParser *parser;
+  GstH264NalUnit nalu;
+  GstH264ParserResult res;
+
+  assert_equals_int (gst_h264_bit_writer_sps (in_sps, TRUE, data, &size),
+      GST_H264_BIT_WRITER_OK);
+
+  parser = gst_h264_nal_parser_new ();
+  res = gst_h264_parser_identify_nalu_unchecked (parser, data, 0, size, &nalu);
+  assert_equals_int (res, GST_H264_PARSER_OK);
+  assert_equals_int (nalu.type, GST_H264_NAL_SPS);
+
+  res = gst_h264_parser_parse_sps (parser, &nalu, out_sps);
+
+  gst_h264_nal_parser_free (parser);
+  return res;
+}
+
+/* SPS dimensions whose product fits in gint (and thus bypassed a plain
+ * width * height <= G_MAXINT check), yet exceed ITU-T H.264 Level 6.2
+ * limits (16880 luma samples) and overflow gst_video_info_set_format()
+ * stride/plane size calculations. */
+GST_START_TEST (test_h264_parse_sps_dimension_bounds)
+{
+  GstH264SPS sps;
+  GstH264SPS parsed;
+
+  /* 40960x40960: product = 1,677,721,600 <= G_MAXINT, but overflows NV12
+   * gst_video_info_set_format() (G_MAXUINT / 3 = 1,431,655,765). */
+  memset (&sps, 0, sizeof (sps));
+  sps.profile_idc = 66;
+  sps.level_idc = 62;
+  sps.chroma_format_idc = 1;
+  sps.pic_width_in_mbs_minus1 = 2559;
+  sps.pic_height_in_map_units_minus1 = 2559;
+  sps.frame_mbs_only_flag = 1;
+  assert_equals_int (parse_synthetic_sps (&sps, &parsed),
+      GST_H264_PARSER_ERROR);
+
+  /* 16x16777216: product = 268,435,456 <= G_MAXINT, but
+   * GST_ROUND_UP_128(16) * 16777216 overflows fill_planes() and
+   * pic_height_in_map_units_minus1 overflows 16-bit HW API fields. */
+  sps.pic_width_in_mbs_minus1 = 0;
+  sps.pic_height_in_map_units_minus1 = 1048575;
+  assert_equals_int (parse_synthetic_sps (&sps, &parsed),
+      GST_H264_PARSER_ERROR);
+
+  /* 16896x16 (1056 MBs = 1 MB above Level 6.2 max of 16880). */
+  sps.pic_width_in_mbs_minus1 = 1055;
+  sps.pic_height_in_map_units_minus1 = 0;
+  assert_equals_int (parse_synthetic_sps (&sps, &parsed),
+      GST_H264_PARSER_ERROR);
+
+  /* 16x16896 interlaced (528 * 32 = 16896 > 16880). */
+  sps.pic_width_in_mbs_minus1 = 0;
+  sps.pic_height_in_map_units_minus1 = 527;
+  sps.frame_mbs_only_flag = 0;
+  assert_equals_int (parse_synthetic_sps (&sps, &parsed),
+      GST_H264_PARSER_ERROR);
+
+  /* 16880x16880 progressive (exact Level 6.2 boundary: 1055 MBs). */
+  sps.pic_width_in_mbs_minus1 = 1054;
+  sps.pic_height_in_map_units_minus1 = 1054;
+  sps.frame_mbs_only_flag = 1;
+  assert_equals_int (parse_synthetic_sps (&sps, &parsed), GST_H264_PARSER_OK);
+  assert_equals_int (parsed.width, 16880);
+  assert_equals_int (parsed.height, 16880);
+  gst_h264_sps_clear (&parsed);
+
+  /* 16880x16864 interlaced (527 * 32 = 16864 <= 16880). */
+  sps.pic_width_in_mbs_minus1 = 1054;
+  sps.pic_height_in_map_units_minus1 = 526;
+  sps.frame_mbs_only_flag = 0;
+  assert_equals_int (parse_synthetic_sps (&sps, &parsed), GST_H264_PARSER_OK);
+  assert_equals_int (parsed.width, 16880);
+  assert_equals_int (parsed.height, 16864);
+  gst_h264_sps_clear (&parsed);
+
+  /* Oversized crop window covering the entire picture must be rejected. */
+  sps.pic_width_in_mbs_minus1 = 3;
+  sps.pic_height_in_map_units_minus1 = 3;
+  sps.frame_mbs_only_flag = 1;
+  sps.frame_cropping_flag = 1;
+  sps.frame_crop_left_offset = 16;
+  sps.frame_crop_right_offset = 16;
+  assert_equals_int (parse_synthetic_sps (&sps, &parsed),
+      GST_H264_PARSER_ERROR);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_h264_forbidden_trailer)
 {
   /* Camera metadata which used to parse as a 32x96 subset SPS. */
@@ -1365,6 +1462,7 @@ h264parser_suite (void)
   tcase_add_test (tc_chain, test_h264_parse_sei_frame_packing_overrun);
   tcase_add_test (tc_chain, test_h264_parse_sps_huge_width);
   tcase_add_test (tc_chain, test_h264_parse_sps_huge_width_height);
+  tcase_add_test (tc_chain, test_h264_parse_sps_dimension_bounds);
 
   return s;
 }
