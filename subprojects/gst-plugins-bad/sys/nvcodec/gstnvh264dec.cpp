@@ -586,7 +586,8 @@ gst_nv_h264_dec_new_sequence (GstH264Decoder * decoder, const GstH264SPS * sps,
 {
   GstNvH264Dec *self = GST_NV_H264_DEC (decoder);
   GstNvH264DecClass *klass = GST_NV_H264_DEC_GET_CLASS (self);
-  guint crop_width, crop_height;
+  gint crop_width, crop_height;
+  guint bitdepth, chroma_format_idc;
   gboolean modified = FALSE;
   gboolean interlaced;
   guint max_width, max_height;
@@ -601,34 +602,37 @@ gst_nv_h264_dec_new_sequence (GstH264Decoder * decoder, const GstH264SPS * sps,
     crop_height = sps->height;
   }
 
-  if (self->width != crop_width || self->height != crop_height ||
-      self->coded_width != (guint) sps->width ||
-      self->coded_height != (guint) sps->height) {
-    GST_INFO_OBJECT (self, "resolution changed %dx%d (%dx%d)",
+  if (crop_width <= 0 || crop_height <= 0 || sps->width <= 0 ||
+      sps->height <= 0) {
+    GST_WARNING_OBJECT (self, "Invalid SPS dimensions %dx%d (%dx%d)",
         crop_width, crop_height, sps->width, sps->height);
-    self->width = crop_width;
-    self->height = crop_height;
-    self->coded_width = sps->width;
-    self->coded_height = sps->height;
+    return GST_FLOW_ERROR;
+  }
+
+  bitdepth = sps->bit_depth_luma_minus8 + 8;
+  chroma_format_idc = sps->chroma_format_idc;
+
+  if (self->width != (guint) crop_width || self->height != (guint) crop_height
+      || self->coded_width != (guint) sps->width
+      || self->coded_height != (guint) sps->height) {
+    GST_INFO_OBJECT (self, "resolution changed %dx%d (%dx%d)", crop_width,
+        crop_height, sps->width, sps->height);
     modified = TRUE;
   }
 
-  if (self->bitdepth != (guint) sps->bit_depth_luma_minus8 + 8) {
+  if (self->bitdepth != bitdepth) {
     GST_INFO_OBJECT (self, "bitdepth changed");
-    self->bitdepth = sps->bit_depth_luma_minus8 + 8;
     modified = TRUE;
   }
 
-  if (self->chroma_format_idc != sps->chroma_format_idc) {
+  if (self->chroma_format_idc != chroma_format_idc) {
     GST_INFO_OBJECT (self, "chroma format changed");
-    self->chroma_format_idc = sps->chroma_format_idc;
     modified = TRUE;
   }
 
   interlaced = !sps->frame_mbs_only_flag;
   if (self->interlaced != interlaced) {
     GST_INFO_OBJECT (self, "interlaced sequence changed");
-    self->interlaced = interlaced;
     modified = TRUE;
   }
 
@@ -642,14 +646,14 @@ gst_nv_h264_dec_new_sequence (GstH264Decoder * decoder, const GstH264SPS * sps,
     GstVideoInfo info;
     GstVideoFormat out_format = GST_VIDEO_FORMAT_UNKNOWN;
 
-    if (self->bitdepth == 8) {
-      if (self->chroma_format_idc == 1)
+    if (bitdepth == 8) {
+      if (chroma_format_idc == 1)
         out_format = GST_VIDEO_FORMAT_NV12;
       else {
         GST_FIXME_OBJECT (self, "Could not support 8bits non-4:2:0 format");
       }
-    } else if (self->bitdepth == 10) {
-      if (self->chroma_format_idc == 1)
+    } else if (bitdepth == 10) {
+      if (chroma_format_idc == 1)
         out_format = GST_VIDEO_FORMAT_P010_10LE;
       else {
         GST_FIXME_OBJECT (self, "Could not support 10bits non-4:2:0 format");
@@ -661,20 +665,24 @@ gst_nv_h264_dec_new_sequence (GstH264Decoder * decoder, const GstH264SPS * sps,
       return GST_FLOW_NOT_NEGOTIATED;
     }
 
-    gst_video_info_set_format (&info, out_format, self->width, self->height);
-    if (self->interlaced)
+    if (!gst_video_info_set_format (&info, out_format, crop_width, crop_height)) {
+      GST_WARNING_OBJECT (self,
+          "Failed to set video info, format %s, width %d, height %d",
+          gst_video_format_to_string (out_format), crop_width, crop_height);
+      return GST_FLOW_ERROR;
+    }
+    if (interlaced)
       GST_VIDEO_INFO_INTERLACE_MODE (&info) = GST_VIDEO_INTERLACE_MODE_MIXED;
 
-    self->max_dpb_size = max_dpb_size;
-    max_width = gst_nv_decoder_get_max_output_size (self->coded_width,
+    max_width = gst_nv_decoder_get_max_output_size (sps->width,
         self->init_max_width, klass->max_width);
-    max_height = gst_nv_decoder_get_max_output_size (self->coded_height,
+    max_height = gst_nv_decoder_get_max_output_size (sps->height,
         self->init_max_height, klass->max_height);
 
     /* FIXME: add support cudaVideoCodec_H264_SVC and cudaVideoCodec_H264_MVC */
     if (!gst_nv_decoder_configure (self->decoder,
-            cudaVideoCodec_H264, &info, self->coded_width, self->coded_height,
-            self->bitdepth, max_dpb_size, FALSE, self->num_output_surfaces,
+            cudaVideoCodec_H264, &info, sps->width, sps->height,
+            bitdepth, max_dpb_size, FALSE, self->num_output_surfaces,
             max_width, max_height)) {
       GST_ERROR_OBJECT (self, "Failed to configure decoder");
       return GST_FLOW_NOT_NEGOTIATED;
@@ -684,6 +692,15 @@ gst_nv_h264_dec_new_sequence (GstH264Decoder * decoder, const GstH264SPS * sps,
       GST_ERROR_OBJECT (self, "Failed to negotiate with downstream");
       return GST_FLOW_NOT_NEGOTIATED;
     }
+
+    self->width = crop_width;
+    self->height = crop_height;
+    self->coded_width = sps->width;
+    self->coded_height = sps->height;
+    self->bitdepth = bitdepth;
+    self->chroma_format_idc = chroma_format_idc;
+    self->interlaced = interlaced;
+    self->max_dpb_size = max_dpb_size;
 
     memset (&self->params, 0, sizeof (CUVIDPICPARAMS));
   }

@@ -298,6 +298,7 @@ gst_nv_decoder_configure (GstNvDecoder * decoder, cudaVideoCodec codec,
     guint num_output_surfaces, guint init_max_width, guint init_max_height)
 {
   CUVIDDECODECREATEINFO create_info = { 0, };
+  GstVideoInfo aligned_info;
   GstVideoFormat format, prev_format = GST_VIDEO_FORMAT_UNKNOWN;
   guint alloc_size;
 
@@ -309,6 +310,18 @@ gst_nv_decoder_configure (GstNvDecoder * decoder, cudaVideoCodec codec,
   g_return_val_if_fail (coded_bitdepth >= 8, FALSE);
   g_return_val_if_fail (pool_size > 0, FALSE);
 
+  format = GST_VIDEO_INFO_FORMAT (info);
+  if (!gst_video_info_set_format (&aligned_info, format,
+          GST_ROUND_UP_2 ((guint) info->width),
+          GST_ROUND_UP_2 ((guint) info->height))) {
+    GST_WARNING_OBJECT (decoder,
+        "Failed to set aligned video info, format %s, width %u, height %u",
+        gst_video_format_to_string (format),
+        GST_ROUND_UP_2 ((guint) info->width),
+        GST_ROUND_UP_2 ((guint) info->height));
+    return FALSE;
+  }
+
   gst_clear_buffer (&decoder->export_buf);
   gst_clear_buffer (&decoder->convert_buf);
   gst_clear_object (&decoder->converter);
@@ -316,7 +329,6 @@ gst_nv_decoder_configure (GstNvDecoder * decoder, cudaVideoCodec codec,
   gst_clear_object (&decoder->interop_12);
 #endif
 
-  format = GST_VIDEO_INFO_FORMAT (info);
   if (decoder->info.finfo)
     prev_format = GST_VIDEO_INFO_FORMAT (&decoder->info);
 
@@ -334,8 +346,7 @@ gst_nv_decoder_configure (GstNvDecoder * decoder, cudaVideoCodec codec,
   }
 
   decoder->info = *info;
-  gst_video_info_set_format (&decoder->aligned_info, format,
-      GST_ROUND_UP_2 (info->width), GST_ROUND_UP_2 (info->height));
+  decoder->aligned_info = aligned_info;
 
   g_mutex_lock (&decoder->lock);
   if (decoder->object) {
