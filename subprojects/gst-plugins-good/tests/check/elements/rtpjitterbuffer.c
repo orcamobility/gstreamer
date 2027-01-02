@@ -2843,6 +2843,78 @@ GST_START_TEST (test_deadline_ts_offset_overflow)
 
 GST_END_TEST;
 
+GST_START_TEST (test_negative_ts_offset_before_packet)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  GstBuffer *buf;
+  GstEvent *event;
+  gboolean got_lost = FALSE;
+  const gint jb_latency_ms = 10;
+
+  gst_harness_set_src_caps (h, generate_caps ());
+
+  /* Configure negative ts-offset exceeding latency before packets arrive,
+   * with mode=none so initial PTS starts at 0. */
+  g_object_set (h->element, "latency", jb_latency_ms,
+      "mode", 0, "do-lost", TRUE, "ts-offset", -40 * GST_MSECOND, NULL);
+
+  /* First packet creates a deadline timer whose timeout + offset would
+   * underflow without protection; it must expire immediately instead of
+   * wrapping around UINT64_MAX and spinning wait_next_timeout(). */
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h, generate_test_buffer (0)));
+
+  buf = gst_harness_pull (h);
+  fail_if (buf == NULL);
+  gst_buffer_unref (buf);
+
+  /* Skip seqnum 1 and push seqnum 2 with the same RTP timestamp (non-
+   * equidistant, so rtp_timer_queue_set_lost() is called with est_pts=0 and
+   * offset=-30ms, exercising LOST-timer underflow directly). */
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h, generate_test_buffer_full (0, 2, 0)));
+
+  /* Verify lost event and seqnum 2 are pushed without hanging or wrapping */
+  while ((event = gst_harness_pull_event (h)) != NULL) {
+    if (GST_EVENT_TYPE (event) == GST_EVENT_CUSTOM_DOWNSTREAM &&
+        gst_event_has_name (event, "GstRTPPacketLost"))
+      got_lost = TRUE;
+    gst_event_unref (event);
+    if (got_lost)
+      break;
+  }
+  fail_unless (got_lost);
+
+  buf = gst_harness_pull (h);
+  fail_if (buf == NULL);
+  gst_buffer_unref (buf);
+
+  /* Updating ts-offset again while a timer is already invalidated must not
+   * corrupt GST_CLOCK_TIME_NONE into UINT64_MAX + offset via safe_add(). */
+  g_object_set (h->element, "ts-offset", -50 * GST_MSECOND, NULL);
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h, generate_test_buffer_full (0, 4, 0)));
+
+  got_lost = FALSE;
+  while ((event = gst_harness_pull_event (h)) != NULL) {
+    if (GST_EVENT_TYPE (event) == GST_EVENT_CUSTOM_DOWNSTREAM &&
+        gst_event_has_name (event, "GstRTPPacketLost"))
+      got_lost = TRUE;
+    gst_event_unref (event);
+    if (got_lost)
+      break;
+  }
+  fail_unless (got_lost);
+
+  buf = gst_harness_pull (h);
+  fail_if (buf == NULL);
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_big_gap_seqnum)
 {
   GstHarness *h = gst_harness_new ("rtpjitterbuffer");
@@ -3962,6 +4034,7 @@ rtpjitterbuffer_suite (void)
 
   tcase_add_test (tc_chain, test_deadline_ts_offset);
   tcase_add_test (tc_chain, test_deadline_ts_offset_overflow);
+  tcase_add_test (tc_chain, test_negative_ts_offset_before_packet);
   tcase_add_test (tc_chain, test_big_gap_seqnum);
   tcase_add_test (tc_chain, test_big_gap_arrival_time);
   tcase_add_test (tc_chain, test_fill_queue);

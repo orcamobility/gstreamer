@@ -305,6 +305,73 @@ GST_START_TEST (test_timer_queue_timer_offset)
 
 GST_END_TEST;
 
+GST_START_TEST (test_timer_queue_timer_offset_underflow)
+{
+  RtpTimerQueue *queue = rtp_timer_queue_new ();
+  RtpTimer *timer;
+
+  /* Negative offset exceeding timeout + delay must invalidate rather than wrap */
+  rtp_timer_queue_set_timer (queue, RTP_TIMER_LOST, 1, 1 * GST_SECOND,
+      0, 0, -2 * GST_SECOND);
+  timer = rtp_timer_queue_find (queue, 1);
+  fail_if (timer == NULL);
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, timer->timeout);
+  fail_unless_equals_int64 (0, timer->offset);
+
+  /* Invalidated timer must be popped immediately at time 0 */
+  timer = rtp_timer_queue_pop_until (queue, 0);
+  fail_if (timer == NULL);
+  fail_unless_equals_int (1, timer->seqnum);
+  rtp_timer_free (timer);
+
+  /* Exact zero boundary must remain valid */
+  rtp_timer_queue_set_deadline (queue, 2, 1 * GST_SECOND, -1 * GST_SECOND);
+  timer = rtp_timer_queue_find (queue, 2);
+  fail_if (timer == NULL);
+  fail_unless_equals_uint64 (0, timer->timeout);
+  fail_unless_equals_int64 (-1 * GST_SECOND, timer->offset);
+
+  /* Update causing underflow must also invalidate */
+  rtp_timer_queue_update_timer (queue, timer, 2, 500 * GST_MSECOND,
+      0, -1 * GST_SECOND, FALSE);
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, timer->timeout);
+  fail_unless_equals_int64 (0, timer->offset);
+
+  /* Extreme negative offset (G_MININT64) must not invoke signed overflow */
+  rtp_timer_queue_set_lost (queue, 3, 1 * GST_SECOND, 0, G_MININT64);
+  timer = rtp_timer_queue_find (queue, 3);
+  fail_if (timer == NULL);
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, timer->timeout);
+  fail_unless_equals_int64 (0, timer->offset);
+
+  /* Positive overflow must also invalidate */
+  rtp_timer_queue_set_timer (queue, RTP_TIMER_LOST, 4, G_MAXUINT64 - 10,
+      0, 0, 20);
+  timer = rtp_timer_queue_find (queue, 4);
+  fail_if (timer == NULL);
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, timer->timeout);
+  fail_unless_equals_int64 (0, timer->offset);
+
+  /* Delay overflow and invalid timeout with non-zero offset must invalidate */
+  rtp_timer_queue_set_timer (queue, RTP_TIMER_EXPECTED, 5, G_MAXUINT64 - 10,
+      20, 0, 0);
+  timer = rtp_timer_queue_find (queue, 5);
+  fail_if (timer == NULL);
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, timer->timeout);
+  fail_unless_equals_int64 (0, timer->offset);
+
+  rtp_timer_queue_set_timer (queue, RTP_TIMER_LOST, 6, GST_CLOCK_TIME_NONE,
+      0, 0, -1 * GST_SECOND);
+  timer = rtp_timer_queue_find (queue, 6);
+  fail_if (timer == NULL);
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, timer->timeout);
+  fail_unless_equals_int64 (0, timer->offset);
+
+  g_object_unref (queue);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtptimerqueue_suite (void)
 {
@@ -319,6 +386,7 @@ rtptimerqueue_suite (void)
   tcase_add_test (tc_chain, test_timer_queue_update_timer_seqnum);
   tcase_add_test (tc_chain, test_timer_queue_dup_timer);
   tcase_add_test (tc_chain, test_timer_queue_timer_offset);
+  tcase_add_test (tc_chain, test_timer_queue_timer_offset_underflow);
 
   return s;
 }
