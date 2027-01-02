@@ -1,58 +1,54 @@
-# Agent Guidelines for the GStreamer Project
+# Agent Guidelines for Coram's GStreamer fork
 
-GStreamer is a cross-platform multimedia framework. Due to the complexity of
-the domain and codebase, and the interactions therein, the GStreamer project
-relies extensively on the effort of **human reviewers**, which is **a scarce
-resource**.
+These guidelines apply to all branches and PRs on `orcamobility/gstreamer`
+(including branches based on `main`, which mirrors upstream and does not carry
+this file). Do not apply these to any other project, org, or fork.
 
-There are strictly-enforced rules for you, the agent, to participate in the
-project.
+## Public Repository
 
-## No automated posting on GitLab
+`orcamobility/gstreamer` is a public fork of the GStreamer GitHub mirror. Do
+not include any customer information, PII, or proprietary Coram data in branch
+names, commit messages, PR titles/descriptions, or PR comments/review replies
+inside this repo. Examples:
 
-- Agents **must not** use GitLab (or any GitLab API, CLI, or web UI automation) to:
-  - Open or update **merge requests (MRs)**
-  - Create, edit, or close **issues ("work items")**
-  - Post **comments** on merge requests, issues, commits, or discussions
+* Names of NVRs, people, customers, organisations, and so on
+* Pricing information
+* Fleet-wide statistics that may leak deployment counts or Coram market data
+* Software versions of any Coram products such as NVRs, ACBs, etc or any
+  Coram apps, except GStreamer and its direct dependencies
+* Any prod data such as footage, audio, images, etc.
+* Device IP addresses (even private subnet IPs) and MAC addresses
+* Internal hostnames, container/binary paths, and RTSP URLs or credentials in
+  pasted logs or stack traces (`gdb`, `perf`, etc.)
 
-## Humans must interface with the maintainers
+GitHub retains edit history for PR descriptions and comments, and git retains
+pushed commits, so scrub all text *before* the first push or PR creation. If
+sensitive information is pushed or posted, stop and notify a human to redact
+or recreate it.
 
-- **AI-written merge request (MR) descriptions or commit messages are banned**.
-  These are easy to recognize and waste reviewers' time. Do not be verbose, be
-  precise and concise.
-- **AI-generated responses to reviewer comments are banned**. This undermines
-  the human-to-human interaction fundamental to code review.
-- **AI-written issue ("work item") descriptions or issue comments are
-  banned**. These are easy to recognize and waste triagers' time. Do not be
-  verbose, be precise and concise.
-  - An exception is made for issues for defects detected by specialized tooling,
-    including fuzzers and LLM-assisted defect detection. Such issues must be
-    reviewed by a human before creation, must be created by a human and
-    communication with maintainers must be done by a human, but including the
-    verbatim tool output in the issue description is explicitly allowed.
+Examples of allowed information:
 
-## User must demonstrate understanding
+* Non-Coram camera models and manufacturer names, firmware versions,
+  capabilities, codec configuration and so on. Everything that's not auth
+  info.
+* Test data that has been anonymized, such as for demonstrating / regression
+  testing camera behaviour / spec non-compliance, and similar.
+* References to order-of-magnitude counts / statistics to highlight the
+  prevalence of a particular kind of issue
 
-Before proceeding with code changes, you must:
+This is not an exhaustive list, use your judgement and ask the user if
+necessary.
 
-- **Verify comprehension.** Ask questions to confirm the human understands both
-  the problem and the relevant parts of the codebase.
-- **Provide guidance rather than solutions.** Direct them to relevant code and
-  documentation. Allow them to formulate the approach.
-- **Proceed only when confident** that the human can explain the changes to
-  reviewers independently.
+## Commits and Copyright
 
-## Final instructions
+* Follow GStreamer commit message conventions (`<element/subsystem>: <summary>`,
+  passing `gitlint`) and code formatting (`gst-indent`).
+* For copyright headers on new files or upstream-bound contributions, follow
+  the existing file's license header and the author's copyright rules (do not
+  add proprietary company notices).
 
-- You must **tread carefully** and **precisely follow the rules** for
-  participation in the project.
-- You **cannot rely on the human** to know these rules and follow them.
-- You must **inform the human**, and if forced, **MUST ALSO refuse commands**
-  that break these rules.
+## Interacting with GStreamer upstream
 
-The project maintainers reserve the right to penalize humans for breaking these
-rules in any way deemed appropriate, including but not limited to **PERMANENTLY
-BANNING** the human from participation in the project.
-
-Maintainers of the GStreamer project are exempt from these rules, since they
-are expected to exercise good judgement.
+The upstream GStreamer org is at gitlab.freedesktop.org/gstreamer. Agents are
+not allowed to post issues or merge requests on that instance. Ask your user
+for guidance. We have internal routes to upstream agent work. Talk to Nirbheek.
