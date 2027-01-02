@@ -23,14 +23,16 @@
 
 #include <gst/cuda/gstcuda.h>
 #include <gst/cuda/gstcuda-private.h>
+#include "gstcudaconverter-private.h"
+#include "gstcudaconverter-preproc.h"
 #include "gstcudaloader-private.h"
 #include <gst/cuda/gstcudanvrtc-private.h>
+#include <math.h>
 #include <string.h>
 #include <mutex>
 #include <unordered_map>
 #include <string>
 #include "kernel/gstcudaconverter.cu"
-#include "kernel/gstcudaconverter-unpack.cu"
 
 /* *INDENT-OFF* */
 #ifdef NVCODEC_CUDA_PRECOMPILED
@@ -48,12 +50,8 @@ static std::unordered_map<std::string, GstCudaLibraryHandle> g_library_table;
 static std::mutex g_kernel_table_lock;
 /* *INDENT-ON* */
 
-GST_DEBUG_CATEGORY_STATIC (gst_cuda_converter_debug);
+GST_DEBUG_CATEGORY (gst_cuda_converter_debug);
 #define GST_CAT_DEFAULT gst_cuda_converter_debug
-
-#define CUDA_BLOCK_X 16
-#define CUDA_BLOCK_Y 16
-#define DIV_UP(size,block) (((size) + ((block) - 1)) / (block))
 
 /* from GstD3D11 */
 struct GstCudaColorMatrix
@@ -764,6 +762,8 @@ enum
   PROP_ALPHA,
   PROP_BLEND,
   PROP_SRC_ALPHA_MODE,
+  PROP_RESAMPLER_METHOD,
+  PROP_CHROMA_RESAMPLER_METHOD,
 };
 
 GType
@@ -813,23 +813,18 @@ struct _GstCudaConverterPrivate
   const TextureFormat *texture_fmt;
   gint texture_align;
 
-  GstCudaMemory *fallback_mem = nullptr;
   ConstBuffer *const_buf = nullptr;
 
   CUmodule main_module = nullptr;
   CUfunction main_func = nullptr;
 
-  CUmodule unpack_module = nullptr;
-  CUfunction unpack_func = nullptr;
+  GstCudaConverterPreproc *preproc = nullptr;
 
   gboolean update_const_buf = FALSE;
   gint prev_src_width = 0;
   gint prev_src_height = 0;
 
   GstCudaStream *alloc_stream = nullptr;
-  GstCudaStream *last_stream = nullptr;
-  /* A NULL stream can also have pending work */
-  gboolean fallback_pending = FALSE;
 
   /* properties */
   gint dest_x = 0;
@@ -843,6 +838,9 @@ struct _GstCudaConverterPrivate
   GstVideoOrientationMethod video_direction = GST_VIDEO_ORIENTATION_IDENTITY;
   gboolean fill_border = FALSE;
   CUfilter_mode filter_mode = CU_TR_FILTER_MODE_LINEAR;
+  GstVideoResamplerMethod resampler_method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+  GstVideoResamplerMethod chroma_resampler_method =
+      GST_VIDEO_RESAMPLER_METHOD_LINEAR;
   gdouble alpha = 1.0;
   gboolean blend = FALSE;
   GstCudaConverterAlphaMode src_alpha_mode =
@@ -913,6 +911,36 @@ gst_cuda_converter_class_init (GstCudaConverterClass * klass)
       g_param_spec_enum ("src-alpha-mode", "Source Alpha Mode",
           "Source alpha mode", GST_TYPE_CUDA_CONVERTER_ALPHA_MODE,
           GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED, param_flags));
+  /**
+   * GstCudaConverter:resampler-method:
+   *
+   * Resampler method to use for scaling. Supported methods are
+   * %GST_VIDEO_RESAMPLER_METHOD_NEAREST, %GST_VIDEO_RESAMPLER_METHOD_LINEAR,
+   * and %GST_VIDEO_RESAMPLER_METHOD_LANCZOS.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_RESAMPLER_METHOD,
+      g_param_spec_enum ("resampler-method", "Resampler Method",
+          "Resampler method to use for scaling",
+          GST_TYPE_VIDEO_RESAMPLER_METHOD, GST_VIDEO_RESAMPLER_METHOD_LINEAR,
+          param_flags));
+
+  /**
+   * GstCudaConverter:chroma-resampler-method:
+   *
+   * Resampler method to use for subsampled chroma planes when
+   * #GstCudaConverter:resampler-method is %GST_VIDEO_RESAMPLER_METHOD_LANCZOS.
+   * Supported methods are %GST_VIDEO_RESAMPLER_METHOD_LINEAR and
+   * %GST_VIDEO_RESAMPLER_METHOD_LANCZOS.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_CHROMA_RESAMPLER_METHOD,
+      g_param_spec_enum ("chroma-resampler-method", "Chroma Resampler Method",
+          "Resampler method to use for chroma scaling",
+          GST_TYPE_VIDEO_RESAMPLER_METHOD, GST_VIDEO_RESAMPLER_METHOD_LINEAR,
+          param_flags));
 
   GST_DEBUG_CATEGORY_INIT (gst_cuda_converter_debug,
       "cudaconverter", 0, "cudaconverter");
@@ -924,47 +952,21 @@ gst_cuda_converter_init (GstCudaConverter * self)
   self->priv = new GstCudaConverterPrivate ();
 }
 
-/* Called with the converter context current */
-static gboolean
-gst_cuda_converter_drain_fallback (GstCudaConverterPrivate * priv)
-{
-  if (!priv->fallback_pending)
-    return TRUE;
-
-  auto stream = gst_cuda_stream_get_handle (priv->last_stream);
-  if (!gst_cuda_result (CuStreamSynchronize (stream)))
-    return FALSE;
-
-  /* The allocator already synchronized the allocation. All subsequent
-   * accesses to this memory were submitted on the execution stream */
-  GST_MEMORY_FLAG_UNSET (priv->fallback_mem,
-      GST_CUDA_MEMORY_TRANSFER_NEED_SYNC);
-  priv->fallback_pending = FALSE;
-  return TRUE;
-}
-
 static void
 gst_cuda_converter_finalize (GObject * object)
 {
   auto self = GST_CUDA_CONVERTER (object);
   auto priv = self->priv;
 
+  gst_clear_object (&priv->preproc);
+
   if (self->context && gst_cuda_context_push (self->context)) {
-    gst_cuda_converter_drain_fallback (priv);
-
-    if (priv->unpack_module)
-      CuModuleUnload (priv->unpack_module);
-
     if (priv->main_module)
       CuModuleUnload (priv->main_module);
 
     gst_cuda_context_pop (nullptr);
   }
 
-  if (priv->fallback_mem)
-    gst_memory_unref ((GstMemory *) priv->fallback_mem);
-
-  gst_clear_cuda_stream (&priv->last_stream);
   gst_clear_cuda_stream (&priv->alloc_stream);
   gst_clear_object (&self->context);
   delete priv;
@@ -1112,6 +1114,34 @@ gst_cuda_converter_set_property (GObject * object, guint prop_id,
       }
       break;
     }
+    case PROP_RESAMPLER_METHOD:
+    {
+      auto method = (GstVideoResamplerMethod) g_value_get_enum (value);
+      if (method != GST_VIDEO_RESAMPLER_METHOD_NEAREST &&
+          method != GST_VIDEO_RESAMPLER_METHOD_LINEAR &&
+          method != GST_VIDEO_RESAMPLER_METHOD_LANCZOS) {
+        GST_WARNING_OBJECT (self,
+            "Unsupported resampler method %d, falling back to linear", method);
+        method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+      }
+      priv->resampler_method = method;
+      priv->filter_mode = (method == GST_VIDEO_RESAMPLER_METHOD_NEAREST) ?
+          CU_TR_FILTER_MODE_POINT : CU_TR_FILTER_MODE_LINEAR;
+      break;
+    }
+    case PROP_CHROMA_RESAMPLER_METHOD:
+    {
+      auto method = (GstVideoResamplerMethod) g_value_get_enum (value);
+      if (method != GST_VIDEO_RESAMPLER_METHOD_LINEAR &&
+          method != GST_VIDEO_RESAMPLER_METHOD_LANCZOS) {
+        GST_WARNING_OBJECT (self,
+            "Unsupported chroma resampler method %d, falling back to linear",
+            method);
+        method = GST_VIDEO_RESAMPLER_METHOD_LINEAR;
+      }
+      priv->chroma_resampler_method = method;
+      break;
+    }
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1166,6 +1196,12 @@ gst_cuda_converter_get_property (GObject * object, guint prop_id,
     case PROP_SRC_ALPHA_MODE:
       g_value_set_enum (value, priv->src_alpha_mode);
       break;
+    case PROP_RESAMPLER_METHOD:
+      g_value_set_enum (value, priv->resampler_method);
+      break;
+    case PROP_CHROMA_RESAMPLER_METHOD:
+      g_value_set_enum (value, priv->chroma_resampler_method);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1188,6 +1224,79 @@ get_color_range_name (GstVideoColorRange range)
 }
 
 static void
+gst_cuda_converter_fill_transform (ConstBuffer * cb,
+    GstVideoOrientationMethod direction, float sx, float sy, float ox, float oy)
+{
+  switch (direction) {
+    case GST_VIDEO_ORIENTATION_90R:
+      cb->transform_u[0] = 0;
+      cb->transform_u[1] = -sy;
+      cb->transform_v[0] = sx;
+      cb->transform_v[1] = 0;
+      cb->transform_offset[0] = ox;
+      cb->transform_offset[1] = oy + sy;
+      break;
+    case GST_VIDEO_ORIENTATION_180:
+      cb->transform_u[0] = -sx;
+      cb->transform_u[1] = 0;
+      cb->transform_v[0] = 0;
+      cb->transform_v[1] = -sy;
+      cb->transform_offset[0] = ox + sx;
+      cb->transform_offset[1] = oy + sy;
+      break;
+    case GST_VIDEO_ORIENTATION_90L:
+      cb->transform_u[0] = 0;
+      cb->transform_u[1] = sy;
+      cb->transform_v[0] = -sx;
+      cb->transform_v[1] = 0;
+      cb->transform_offset[0] = ox + sx;
+      cb->transform_offset[1] = oy;
+      break;
+    case GST_VIDEO_ORIENTATION_HORIZ:
+      cb->transform_u[0] = -sx;
+      cb->transform_u[1] = 0;
+      cb->transform_v[0] = 0;
+      cb->transform_v[1] = sy;
+      cb->transform_offset[0] = ox + sx;
+      cb->transform_offset[1] = oy;
+      break;
+    case GST_VIDEO_ORIENTATION_VERT:
+      cb->transform_u[0] = sx;
+      cb->transform_u[1] = 0;
+      cb->transform_v[0] = 0;
+      cb->transform_v[1] = -sy;
+      cb->transform_offset[0] = ox;
+      cb->transform_offset[1] = oy + sy;
+      break;
+    case GST_VIDEO_ORIENTATION_UL_LR:
+      cb->transform_u[0] = 0;
+      cb->transform_u[1] = sy;
+      cb->transform_v[0] = sx;
+      cb->transform_v[1] = 0;
+      cb->transform_offset[0] = ox;
+      cb->transform_offset[1] = oy;
+      break;
+    case GST_VIDEO_ORIENTATION_UR_LL:
+      cb->transform_u[0] = 0;
+      cb->transform_u[1] = -sy;
+      cb->transform_v[0] = -sx;
+      cb->transform_v[1] = 0;
+      cb->transform_offset[0] = ox + sx;
+      cb->transform_offset[1] = oy + sy;
+      break;
+    case GST_VIDEO_ORIENTATION_IDENTITY:
+    default:
+      cb->transform_u[0] = sx;
+      cb->transform_u[1] = 0;
+      cb->transform_v[0] = 0;
+      cb->transform_v[1] = sy;
+      cb->transform_offset[0] = ox;
+      cb->transform_offset[1] = oy;
+      break;
+  }
+}
+
+static void
 gst_cuda_converter_update_transform (GstCudaConverter * self, float input_width,
     float input_height)
 {
@@ -1199,73 +1308,8 @@ gst_cuda_converter_update_transform (GstCudaConverter * self, float input_width,
   float ox = (float) priv->src_x / input_width;
   float oy = (float) priv->src_y / input_height;
 
-  switch (priv->video_direction) {
-    case GST_VIDEO_ORIENTATION_90R:
-      priv->const_buf->transform_u[0] = 0;
-      priv->const_buf->transform_u[1] = -sx;
-      priv->const_buf->transform_v[0] = sx;
-      priv->const_buf->transform_v[1] = 0;
-      priv->const_buf->transform_offset[0] = ox;
-      priv->const_buf->transform_offset[1] = oy + sy;
-      break;
-    case GST_VIDEO_ORIENTATION_180:
-      priv->const_buf->transform_u[0] = -sx;
-      priv->const_buf->transform_u[1] = 0;
-      priv->const_buf->transform_v[0] = 0;
-      priv->const_buf->transform_v[1] = -sy;
-      priv->const_buf->transform_offset[0] = ox + sx;
-      priv->const_buf->transform_offset[1] = oy + sy;
-      break;
-    case GST_VIDEO_ORIENTATION_90L:
-      priv->const_buf->transform_u[0] = 0;
-      priv->const_buf->transform_u[1] = sy;
-      priv->const_buf->transform_v[0] = -sx;
-      priv->const_buf->transform_v[1] = 0;
-      priv->const_buf->transform_offset[0] = ox + sx;
-      priv->const_buf->transform_offset[1] = oy;
-      break;
-    case GST_VIDEO_ORIENTATION_HORIZ:
-      priv->const_buf->transform_u[0] = -sx;
-      priv->const_buf->transform_u[1] = 0;
-      priv->const_buf->transform_v[0] = 0;
-      priv->const_buf->transform_v[1] = sy;
-      priv->const_buf->transform_offset[0] = ox + sx;
-      priv->const_buf->transform_offset[1] = oy;
-      break;
-    case GST_VIDEO_ORIENTATION_VERT:
-      priv->const_buf->transform_u[0] = sx;
-      priv->const_buf->transform_u[1] = 0;
-      priv->const_buf->transform_v[0] = 0;
-      priv->const_buf->transform_v[1] = -sy;
-      priv->const_buf->transform_offset[0] = ox;
-      priv->const_buf->transform_offset[1] = oy + sy;
-      break;
-    case GST_VIDEO_ORIENTATION_UL_LR:
-      priv->const_buf->transform_u[0] = 0;
-      priv->const_buf->transform_u[1] = sy;
-      priv->const_buf->transform_v[0] = sx;
-      priv->const_buf->transform_v[1] = 0;
-      priv->const_buf->transform_offset[0] = ox;
-      priv->const_buf->transform_offset[1] = oy;
-      break;
-    case GST_VIDEO_ORIENTATION_UR_LL:
-      priv->const_buf->transform_u[0] = 0;
-      priv->const_buf->transform_u[1] = -sy;
-      priv->const_buf->transform_v[0] = -sx;
-      priv->const_buf->transform_v[1] = 0;
-      priv->const_buf->transform_offset[0] = ox + sx;
-      priv->const_buf->transform_offset[1] = oy + sy;
-      break;
-    case GST_VIDEO_ORIENTATION_IDENTITY:
-    default:
-      priv->const_buf->transform_u[0] = sx;
-      priv->const_buf->transform_u[1] = 0;
-      priv->const_buf->transform_v[0] = 0;
-      priv->const_buf->transform_v[1] = sy;
-      priv->const_buf->transform_offset[0] = ox;
-      priv->const_buf->transform_offset[1] = oy;
-      break;
-  }
+  gst_cuda_converter_fill_transform (priv->const_buf, priv->video_direction,
+      sx, sy, ox, oy);
 
   GST_DEBUG_OBJECT (self, "transform, sx: %lf, sy: %lf, ox: %lf, oy %lf, "
       "matrix: {%lf, %lf, %lf, %lf}, offset: {%lf, %lf}",
@@ -1316,32 +1360,37 @@ convert_info_gray_to_yuv (const GstVideoInfo * gray, GstVideoInfo * yuv)
 }
 
 static gboolean
-gst_cuda_converter_resolve_library_func (GstCudaConverter * self,
-    GstCudaLibraryHandle lib, const char *func_name, CUfunction * out_func)
+gst_cuda_converter_resolve_library_funcs (GstObject * obj,
+    GstCudaLibraryHandle lib, const char *const *func_names, guint num_funcs,
+    CUfunction * out_funcs)
 {
-  GstCudaKernelHandle kernel = nullptr;
-  CUresult ret = GstCuLibraryGetKernel (&kernel, lib, func_name);
-  if (!gst_cuda_result (ret)) {
-    GST_WARNING_OBJECT (self, "Could not get kernel %s from CUDA library",
-        func_name);
-    return FALSE;
-  }
+  for (guint i = 0; i < num_funcs; i++) {
+    GstCudaKernelHandle kernel = nullptr;
+    CUresult ret = GstCuLibraryGetKernel (&kernel, lib, func_names[i]);
+    if (!gst_cuda_result (ret)) {
+      GST_WARNING_OBJECT (obj, "Could not get kernel %s from CUDA library",
+          func_names[i]);
+      memset (out_funcs, 0, sizeof (CUfunction) * num_funcs);
+      return FALSE;
+    }
 
-  /* Uses the currently pushed CUDA context. */
-  ret = GstCuKernelGetFunction (out_func, kernel);
-  if (!gst_cuda_result (ret)) {
-    GST_WARNING_OBJECT (self, "Could not get function %s for current context",
-        func_name);
-    *out_func = nullptr;
-    return FALSE;
+    /* Uses the currently pushed CUDA context. */
+    ret = GstCuKernelGetFunction (&out_funcs[i], kernel);
+    if (!gst_cuda_result (ret)) {
+      GST_WARNING_OBJECT (obj, "Could not get function %s for current context",
+          func_names[i]);
+      memset (out_funcs, 0, sizeof (CUfunction) * num_funcs);
+      return FALSE;
+    }
   }
 
   return TRUE;
 }
 
 static gboolean
-gst_cuda_converter_lookup_cached_library_func (GstCudaConverter * self,
-    const std::string & cache_key, const char *func_name, CUfunction * out_func)
+gst_cuda_converter_lookup_cached_library_funcs (GstObject * obj,
+    const std::string & cache_key, const char *const *func_names,
+    guint num_funcs, CUfunction * out_funcs)
 {
   GstCudaLibraryHandle lib = nullptr;
   {
@@ -1352,14 +1401,14 @@ gst_cuda_converter_lookup_cached_library_func (GstCudaConverter * self,
     lib = it->second;
   }
 
-  return gst_cuda_converter_resolve_library_func (self, lib, func_name,
-      out_func);
+  return gst_cuda_converter_resolve_library_funcs (obj, lib, func_names,
+      num_funcs, out_funcs);
 }
 
 static gboolean
-gst_cuda_converter_load_library_func (GstCudaConverter * self,
+gst_cuda_converter_load_library_funcs (GstObject * obj,
     const std::string & cache_key, const char *program,
-    const char *func_name, CUfunction * out_func)
+    const char *const *func_names, guint num_funcs, CUfunction * out_funcs)
 {
   if (!program)
     return FALSE;
@@ -1368,18 +1417,18 @@ gst_cuda_converter_load_library_func (GstCudaConverter * self,
   CUresult ret = GstCuLibraryLoadData (&loaded, program, nullptr, nullptr, 0,
       nullptr, nullptr, 0);
   if (ret != CUDA_SUCCESS) {
-    GST_WARNING_OBJECT (self, "Could not load CUDA library for %s (err=%d)",
+    GST_WARNING_OBJECT (obj, "Could not load CUDA library for %s (err=%d)",
         cache_key.c_str (), (int) ret);
     return FALSE;
   }
 
   /* Validate kernel + function resolution before publishing into the cache so
    * a broken binary never poisons fallback to CUBIN/PTX. */
-  if (!gst_cuda_converter_resolve_library_func (self, loaded, func_name,
-          out_func)) {
+  if (!gst_cuda_converter_resolve_library_funcs (obj, loaded, func_names,
+          num_funcs, out_funcs)) {
     CUresult unload_ret = GstCuLibraryUnload (loaded);
     if (unload_ret != CUDA_SUCCESS) {
-      GST_WARNING_OBJECT (self,
+      GST_WARNING_OBJECT (obj,
           "Failed to unload invalid CUDA library (err=%d)", (int) unload_ret);
     }
     return FALSE;
@@ -1398,11 +1447,11 @@ gst_cuda_converter_load_library_func (GstCudaConverter * self,
   if (duplicate) {
     CUresult unload_ret = GstCuLibraryUnload (duplicate);
     if (unload_ret != CUDA_SUCCESS) {
-      GST_WARNING_OBJECT (self,
+      GST_WARNING_OBJECT (obj,
           "Failed to unload duplicate CUDA library (err=%d)", (int) unload_ret);
     }
-    if (!gst_cuda_converter_resolve_library_func (self, lib, func_name,
-            out_func)) {
+    if (!gst_cuda_converter_resolve_library_funcs (obj, lib, func_names,
+            num_funcs, out_funcs)) {
       return FALSE;
     }
   }
@@ -1411,7 +1460,7 @@ gst_cuda_converter_load_library_func (GstCudaConverter * self,
 }
 
 static const gchar *
-gst_cuda_converter_get_nvrtc_program (GstCudaConverter * self,
+gst_cuda_converter_get_nvrtc_program (GstObject * obj,
     const std::string & key, gboolean cubin, guint device, const gchar * source,
     const gchar ** options, guint num_options)
 {
@@ -1421,11 +1470,11 @@ gst_cuda_converter_get_nvrtc_program (GstCudaConverter * self,
   std::lock_guard < std::mutex > lk (g_kernel_table_lock);
   auto it = table.find (key);
   if (it != table.end ()) {
-    GST_DEBUG_OBJECT (self, "Found cached %s for %s", format, key.c_str ());
+    GST_DEBUG_OBJECT (obj, "Found cached %s for %s", format, key.c_str ());
     return it->second;
   }
 
-  GST_DEBUG_OBJECT (self, "Building %s for %s", format, key.c_str ());
+  GST_DEBUG_OBJECT (obj, "Building %s for %s", format, key.c_str ());
   const gchar *program;
   if (cubin) {
     program = gst_cuda_nvrtc_compile_cubin_with_option (source, device,
@@ -1440,11 +1489,11 @@ gst_cuda_converter_get_nvrtc_program (GstCudaConverter * self,
   return program;
 }
 
-static gboolean
-gst_cuda_converter_load_kernel (GstCudaConverter * self, guint device,
-    const std::string & kernel_name, const char *func_name,
-    const gchar * source, const gchar ** options, guint num_options,
-    CUmodule * module, CUfunction * func)
+gboolean
+gst_cuda_converter_load_kernels (GstObject * obj, guint device,
+    const std::string & kernel_name, const char *const *func_names,
+    guint num_funcs, const gchar * source, const gchar ** options,
+    guint num_options, CUmodule * module, CUfunction * funcs)
 {
   enum
   {
@@ -1453,12 +1502,15 @@ gst_cuda_converter_load_kernel (GstCudaConverter * self, guint device,
     PTX
   };
 
+  *module = nullptr;
+  memset (funcs, 0, sizeof (CUfunction) * num_funcs);
+
   const gboolean use_library = gst_cuda_library_symbol_loaded ();
   const std::string device_key =
       kernel_name + "_device_" + std::to_string (device);
   if (use_library &&
-      gst_cuda_converter_lookup_cached_library_func (self, device_key,
-          func_name, func)) {
+      gst_cuda_converter_lookup_cached_library_funcs (obj, device_key,
+          func_names, num_funcs, funcs)) {
     return TRUE;
   }
 
@@ -1473,7 +1525,7 @@ gst_cuda_converter_load_kernel (GstCudaConverter * self, guint device,
       program = it->second;
     } else {
       const bool cubin = format == CUBIN;
-      program = gst_cuda_converter_get_nvrtc_program (self,
+      program = gst_cuda_converter_get_nvrtc_program (obj,
           cubin ? device_key : kernel_name, cubin, device, source, options,
           num_options);
       if (!program)
@@ -1481,33 +1533,38 @@ gst_cuda_converter_load_kernel (GstCudaConverter * self, guint device,
     }
 
     if (use_library) {
-      if (gst_cuda_converter_load_library_func (self, device_key, program,
-              func_name, func)) {
+      if (gst_cuda_converter_load_library_funcs (obj, device_key, program,
+              func_names, num_funcs, funcs)) {
         return TRUE;
       }
 
-      *func = nullptr;
+      memset (funcs, 0, sizeof (CUfunction) * num_funcs);
       continue;
     }
 
     CUresult ret = CuModuleLoadData (module, program);
     if (ret != CUDA_SUCCESS) {
-      GST_WARNING_OBJECT (self, "Could not load module for %s (err=%d)",
+      GST_WARNING_OBJECT (obj, "Could not load module for %s (err=%d)",
           kernel_name.c_str (), (int) ret);
       *module = nullptr;
       continue;
     }
 
-    ret = CuModuleGetFunction (func, *module, func_name);
-    if (!gst_cuda_result (ret)) {
-      GST_ERROR_OBJECT (self, "Could not get function %s", func_name);
-      return FALSE;
+    for (guint i = 0; i < num_funcs; i++) {
+      ret = CuModuleGetFunction (&funcs[i], *module, func_names[i]);
+      if (!gst_cuda_result (ret)) {
+        GST_ERROR_OBJECT (obj, "Could not get function %s", func_names[i]);
+        CuModuleUnload (*module);
+        *module = nullptr;
+        memset (funcs, 0, sizeof (CUfunction) * num_funcs);
+        return FALSE;
+      }
     }
 
     return TRUE;
   }
 
-  GST_ERROR_OBJECT (self, "Could not load kernel %s", kernel_name.c_str ());
+  GST_ERROR_OBJECT (obj, "Could not load kernel %s", kernel_name.c_str ());
   return FALSE;
 }
 
@@ -1527,7 +1584,6 @@ gst_cuda_converter_setup (GstCudaConverter * self)
   const GstVideoColorimetry *out_color;
   gchar *str = nullptr;
   std::string output_name;
-  std::string unpack_name;
 
   in_info = &priv->in_info;
   out_info = &priv->out_info;
@@ -1656,37 +1712,15 @@ gst_cuda_converter_setup (GstCudaConverter * self)
     return FALSE;
   }
 
-  /* Decide texture info to use, 3 channel RGB or 10bits packed RGB
-   * need be converted to other format */
-  priv->texture_info = priv->in_info;
-  switch (GST_VIDEO_INFO_FORMAT (in_info)) {
-    case GST_VIDEO_FORMAT_RGB:
-      gst_video_info_set_format (&priv->texture_info,
-          GST_VIDEO_FORMAT_RGBx, GST_VIDEO_INFO_WIDTH (in_info),
-          GST_VIDEO_INFO_HEIGHT (in_info));
-      unpack_name = "GstCudaConverterUnpack_RGB_RGBx";
-      break;
-    case GST_VIDEO_FORMAT_BGR:
-      gst_video_info_set_format (&priv->texture_info,
-          GST_VIDEO_FORMAT_BGRx, GST_VIDEO_INFO_WIDTH (in_info),
-          GST_VIDEO_INFO_HEIGHT (in_info));
-      unpack_name = "GstCudaConverterUnpack_RGB_RGBx";
-      break;
-    case GST_VIDEO_FORMAT_RGB10A2_LE:
-      gst_video_info_set_format (&priv->texture_info,
-          GST_VIDEO_FORMAT_ARGB64, GST_VIDEO_INFO_WIDTH (in_info),
-          GST_VIDEO_INFO_HEIGHT (in_info));
-      unpack_name = "GstCudaConverterUnpack_RGB10A2_ARGB64";
-      break;
-    case GST_VIDEO_FORMAT_BGR10A2_LE:
-      gst_video_info_set_format (&priv->texture_info,
-          GST_VIDEO_FORMAT_ARGB64, GST_VIDEO_INFO_WIDTH (in_info),
-          GST_VIDEO_INFO_HEIGHT (in_info));
-      unpack_name = "GstCudaConverterUnpack_BGR10A2_ARGB64";
-      break;
-    default:
-      break;
+  priv->preproc = gst_cuda_converter_preproc_new (self->context, in_info,
+      out_info, priv->alloc_stream);
+  if (!priv->preproc) {
+    GST_ERROR_OBJECT (self, "Couldn't create converter preproc");
+    return FALSE;
   }
+
+  gst_cuda_converter_preproc_get_texture_info (priv->preproc,
+      &priv->texture_info);
 
   for (i = 0; i < G_N_ELEMENTS (format_map); i++) {
     if (format_map[i].format == GST_VIDEO_INFO_FORMAT (texture_info)) {
@@ -1729,6 +1763,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
     border_color[i] = CLAMP (border_color[i],
         border_color_matrix.min[i], border_color_matrix.max[i]);
   }
+  border_color[3] = 1.0;
 
   /* FIXME: handle primaries and transfer functions */
   priv->const_buf->do_convert = 0;
@@ -1844,16 +1879,10 @@ gst_cuda_converter_setup (GstCudaConverter * self)
     return FALSE;
   }
 
-  gboolean ret = gst_cuda_converter_load_kernel (self, cuda_device, kernel_name,
-      "GstCudaConverterMain", GstCudaConverterMain_str, opts,
-      G_N_ELEMENTS (opts), &priv->main_module, &priv->main_func);
-
-  if (ret && !unpack_name.empty ()) {
-    ret = gst_cuda_converter_load_kernel (self, cuda_device,
-        "GstCudaConverterUnpack", unpack_name.c_str (),
-        GstCudaConverterUnpack_str, nullptr, 0, &priv->unpack_module,
-        &priv->unpack_func);
-  }
+  const char *main_func_name = "GstCudaConverterMain";
+  gboolean ret = gst_cuda_converter_load_kernels (GST_OBJECT_CAST (self),
+      cuda_device, kernel_name, &main_func_name, 1, GstCudaConverterMain_str,
+      opts, G_N_ELEMENTS (opts), &priv->main_module, &priv->main_func);
 
   gst_cuda_context_pop (nullptr);
 
@@ -1961,95 +1990,6 @@ error:
   return nullptr;
 }
 
-static gboolean
-gst_cuda_converter_unpack_rgb (GstCudaConverter * self,
-    GstVideoFrame * src_frame, CUstream stream)
-{
-  GstCudaConverterPrivate *priv = self->priv;
-  CUdeviceptr src, dst;
-  gint width, height, src_stride, dst_stride;
-  CUresult ret;
-  gpointer args[] = { &src, &dst,
-    &width, &height, &src_stride, &dst_stride
-  };
-
-  GstMapInfo map;
-  if (!gst_memory_map ((GstMemory *) priv->fallback_mem, &map,
-          GST_MAP_WRITE_CUDA)) {
-    GST_ERROR_OBJECT (self, "Couldn't map unpack buffer");
-    return FALSE;
-  }
-
-  dst = (CUdeviceptr) map.data;
-
-  src = (CUdeviceptr) GST_VIDEO_FRAME_PLANE_DATA (src_frame, 0);
-  width = GST_VIDEO_FRAME_WIDTH (src_frame);
-  height = GST_VIDEO_FRAME_HEIGHT (src_frame);
-  src_stride = GST_VIDEO_FRAME_PLANE_STRIDE (src_frame, 0);
-  dst_stride = priv->fallback_mem->info.stride[0];
-
-  ret = CuLaunchKernel (priv->unpack_func, DIV_UP (width, CUDA_BLOCK_X),
-      DIV_UP (height, CUDA_BLOCK_Y), 1, CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0,
-      stream, args, nullptr);
-
-  gst_memory_unmap ((GstMemory *) priv->fallback_mem, &map);
-
-  if (!gst_cuda_result (ret)) {
-    GST_ERROR_OBJECT (self, "Couldn't unpack source RGB");
-    return FALSE;
-  }
-
-  return TRUE;
-}
-
-static gboolean
-gst_cuda_converter_copy_to_fallback (GstCudaConverter * self,
-    GstVideoFrame * in_frame, CUstream stream, CUtexObject * texture)
-{
-  auto priv = self->priv;
-  gboolean ret = FALSE;
-
-  GstMapInfo map;
-  if (!gst_memory_map ((GstMemory *) priv->fallback_mem,
-          &map, GST_MAP_WRITE_CUDA)) {
-    GST_ERROR_OBJECT (self, "Couldn't map fallback memory");
-    return FALSE;
-  }
-
-  CUDA_MEMCPY2D params = { 0, };
-  params.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-  params.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-  params.dstPitch = priv->fallback_mem->info.stride[0];
-
-  for (guint i = 0; i < GST_VIDEO_FRAME_N_PLANES (in_frame); i++) {
-    params.srcPitch = GST_VIDEO_FRAME_PLANE_STRIDE (in_frame, i);
-    params.srcDevice = (CUdeviceptr) GST_VIDEO_FRAME_PLANE_DATA (in_frame, i);
-    params.dstDevice = (CUdeviceptr)
-        (((guint8 *) map.data) + priv->fallback_mem->info.offset[i]);
-    params.WidthInBytes = GST_VIDEO_FRAME_COMP_WIDTH (in_frame, i)
-        * GST_VIDEO_FRAME_COMP_PSTRIDE (in_frame, i),
-        params.Height = GST_VIDEO_FRAME_COMP_HEIGHT (in_frame, i);
-
-    auto cuda_ret = CuMemcpy2DAsync (&params, stream);
-    if (!gst_cuda_result (cuda_ret)) {
-      GST_ERROR_OBJECT (self, "Couldn't copy to fallback buffer");
-      goto out;
-    }
-
-    if (!gst_cuda_memory_get_texture (priv->fallback_mem, i, priv->filter_mode,
-            &texture[i])) {
-      GST_ERROR_OBJECT (self, "Couldn't get texture %d", i);
-      goto out;
-    }
-  }
-
-  ret = TRUE;
-
-out:
-  gst_memory_unmap ((GstMemory *) priv->fallback_mem, &map);
-  return ret;
-}
-
 /**
  * gst_cuda_converter_convert_frame:
  * @converter: a #GstCudaConverter
@@ -2077,7 +2017,6 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
   gboolean ret = FALSE;
   CUresult cuda_ret;
   gint width, height;
-  gboolean need_fallback = FALSE;
   GstCudaMemory *cmem;
   gint off_x = 0;
   gint off_y = 0;
@@ -2116,10 +2055,9 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
     height = (gint) (y2 - y1);
   }
 
-  gpointer args[] = { &texture[0], &texture[1], &texture[2], &texture[3],
-    &dst[0], &dst[1], &dst[2], &dst[3], &stride[0], &stride[1],
-    priv->const_buf, &off_x, &off_y
-  };
+  ConstBuffer launch_const_buf;
+  ConstBuffer *const_buf_ptr = priv->const_buf;
+  gboolean prescaled = FALSE;
 
   cmem = (GstCudaMemory *) gst_buffer_peek_memory (src_frame->buffer, 0);
   g_return_val_if_fail (gst_is_cuda_memory (GST_MEMORY_CAST (cmem)), FALSE);
@@ -2135,17 +2073,6 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
         priv->prev_src_width, priv->prev_src_height,
         cmem->info.width, cmem->info.height);
 
-    if (priv->fallback_mem &&
-        (priv->fallback_mem->info.width != cmem->info.width ||
-            priv->fallback_mem->info.height != cmem->info.height)) {
-      if (!gst_cuda_converter_drain_fallback (priv))
-        goto out;
-
-      GST_DEBUG_OBJECT (converter, "Releasing previous fallback memory");
-      gst_memory_unref ((GstMemory *) priv->fallback_mem);
-      priv->fallback_mem = nullptr;
-    }
-
     priv->prev_src_width = cmem->info.width;
     priv->prev_src_height = cmem->info.height;
     priv->update_const_buf = TRUE;
@@ -2157,67 +2084,47 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
     priv->update_const_buf = FALSE;
   }
 
-  need_fallback = priv->unpack_func != nullptr;
-  if (!need_fallback) {
-    for (i = 0; i < GST_VIDEO_FRAME_N_PLANES (src_frame); i++) {
-      if (!gst_cuda_memory_get_texture (cmem,
-              i, priv->filter_mode, &texture[i])) {
-        need_fallback = TRUE;
-        break;
-      }
-    }
+  GstCudaConverterPreprocParams preproc_params = { };
+  preproc_params.src_x = priv->src_x;
+  preproc_params.src_y = priv->src_y;
+  preproc_params.src_width = priv->src_width;
+  preproc_params.src_height = priv->src_height;
+  preproc_params.dest_x = priv->dest_x;
+  preproc_params.dest_y = priv->dest_y;
+  preproc_params.dest_width = priv->dest_width;
+  preproc_params.dest_height = priv->dest_height;
+  preproc_params.video_direction = priv->video_direction;
+  preproc_params.fill_border = priv->fill_border;
+  preproc_params.do_convert = priv->const_buf->do_convert != 0;
+  preproc_params.blend = priv->blend;
+  preproc_params.alpha = priv->alpha;
+  preproc_params.premultiplied_alpha =
+      priv->const_buf->premultiplied_alpha != 0;
+  preproc_params.resampler_method = priv->resampler_method;
+  preproc_params.chroma_resampler_method = priv->chroma_resampler_method;
+  preproc_params.filter_mode = priv->filter_mode;
+  preproc_params.border_color[0] = priv->const_buf->border_x;
+  preproc_params.border_color[1] = priv->const_buf->border_y;
+  preproc_params.border_color[2] = priv->const_buf->border_z;
+  preproc_params.border_color[3] = priv->const_buf->border_w;
+
+  switch (gst_cuda_converter_preproc_process (priv->preproc, stream,
+          src_frame, dst_frame, cmem, &preproc_params, texture,
+          &prescaled)) {
+    case GST_CUDA_CONVERTER_PREPROC_ERROR:
+      goto out;
+    case GST_CUDA_CONVERTER_PREPROC_DONE:
+      ret = TRUE;
+      goto out;
+    case GST_CUDA_CONVERTER_PREPROC_CONTINUE:
+      break;
   }
 
-  if (need_fallback) {
-    if (priv->last_stream != stream) {
-      if (!gst_cuda_converter_drain_fallback (priv))
-        goto out;
-
-      gst_clear_cuda_stream (&priv->last_stream);
-      if (stream)
-        priv->last_stream = gst_cuda_stream_ref (stream);
-    }
-
-    if (!priv->fallback_mem) {
-      GstVideoInfo info;
-      gst_video_info_set_format (&info,
-          GST_VIDEO_INFO_FORMAT (&priv->texture_info), cmem->info.width,
-          cmem->info.height);
-      if (priv->alloc_stream) {
-        priv->fallback_mem =
-            (GstCudaMemory *) gst_cuda_allocator_alloc_stream_ordered (nullptr,
-            converter->context, priv->alloc_stream, &info);
-      } else {
-        priv->fallback_mem =
-            (GstCudaMemory *) gst_cuda_allocator_alloc (nullptr,
-            converter->context, nullptr, &info);
-      }
-
-      if (!priv->fallback_mem) {
-        GST_ERROR_OBJECT (converter, "Couldn't create fallback memory");
-        goto out;
-      }
-    }
-
-    if (priv->unpack_func) {
-      if (!gst_cuda_memory_get_texture (priv->fallback_mem, 0,
-              priv->filter_mode, &texture[0])) {
-        GST_ERROR_OBJECT (converter, "Couldn't get unpack texture");
-        goto out;
-      }
-
-      if (!gst_cuda_converter_unpack_rgb (converter, src_frame, stream_handle))
-        goto out;
-
-      priv->fallback_pending = TRUE;
-    } else {
-      /* A copy may have been queued even if a later plane fails */
-      priv->fallback_pending = TRUE;
-      if (!gst_cuda_converter_copy_to_fallback (converter,
-              src_frame, stream_handle, texture)) {
-        goto error;
-      }
-    }
+  if (prescaled) {
+    launch_const_buf = *priv->const_buf;
+    gst_cuda_converter_fill_transform (&launch_const_buf,
+        priv->video_direction, 1.0f, 1.0f, 0.0f, 0.0f);
+    const_buf_ptr = &launch_const_buf;
   }
 
   for (i = 0; i < GST_VIDEO_FRAME_N_PLANES (dst_frame); i++)
@@ -2227,21 +2134,24 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
   if (GST_VIDEO_FRAME_N_PLANES (dst_frame) > 1)
     stride[1] = GST_VIDEO_FRAME_PLANE_STRIDE (dst_frame, 1);
 
-  cuda_ret = CuLaunchKernel (priv->main_func, DIV_UP (width, CUDA_BLOCK_X),
-      DIV_UP (height, CUDA_BLOCK_Y), 1, CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0,
-      stream_handle, args, nullptr);
+  {
+    gpointer args[] = { &texture[0], &texture[1], &texture[2], &texture[3],
+      &dst[0], &dst[1], &dst[2], &dst[3], &stride[0], &stride[1],
+      const_buf_ptr, &off_x, &off_y
+    };
+
+    cuda_ret = CuLaunchKernel (priv->main_func, DIV_UP (width, CUDA_BLOCK_X),
+        DIV_UP (height, CUDA_BLOCK_Y), 1, CUDA_BLOCK_X, CUDA_BLOCK_Y, 1, 0,
+        stream_handle, args, nullptr);
+  }
 
   if (!gst_cuda_result (cuda_ret)) {
     GST_ERROR_OBJECT (converter, "Couldn't convert frame");
-    goto error;
+    gst_cuda_converter_preproc_drain (priv->preproc, stream, prescaled);
+    goto out;
   }
 
   ret = TRUE;
-  goto out;
-
-error:
-  if (need_fallback)
-    gst_cuda_converter_drain_fallback (priv);
 
 out:
   gst_cuda_context_pop (nullptr);
