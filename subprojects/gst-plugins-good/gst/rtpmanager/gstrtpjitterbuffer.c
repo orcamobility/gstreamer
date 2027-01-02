@@ -2381,22 +2381,24 @@ get_pts_timeout (const RtpTimer * timer)
 static inline gboolean
 safe_add (guint64 * res, guint64 val, gint64 offset)
 {
-  if (val <= G_MAXINT64) {
-    gint64 tmp = (gint64) val + offset;
-    if (tmp >= 0) {
-      *res = tmp;
-      return TRUE;
-    }
+  if (!GST_CLOCK_TIME_IS_VALID (val))
     return FALSE;
+
+  if (offset >= 0) {
+    guint64 uoff = (guint64) offset;
+
+    if (uoff >= GST_CLOCK_TIME_NONE - val)
+      return FALSE;
+    *res = val + uoff;
+    return TRUE;
+  } else {
+    guint64 uoff = (guint64) (-(offset + 1)) + 1;
+
+    if (val < uoff)
+      return FALSE;
+    *res = val - uoff;
+    return TRUE;
   }
-  /* From here, val > G_MAXINT64 */
-
-  /* Negative value */
-  if (offset < 0 && val < -offset)
-    return FALSE;
-
-  *res = val + offset;
-  return TRUE;
 }
 
 static void
@@ -2793,7 +2795,14 @@ gst_rtp_jitter_buffer_handle_missing_packets (GstRtpJitterBuffer * jitterbuffer,
 
     /* a packet is considered too late if our estimated pts plus all
        applicable offsets are in the past */
-    too_late = now > (est_pts + offset);
+    {
+      GstClockTime est_timeout;
+
+      if (safe_add (&est_timeout, est_pts, offset))
+        too_late = now > est_timeout;
+      else
+        too_late = offset < 0;
+    }
 
     /* Here we optimistically try to save any packets that could potentially
        be saved by making sure we create lost/rtx timers for them, and for
@@ -4375,14 +4384,17 @@ do_expected_timeout (GstRtpJitterBuffer * jitterbuffer, RtpTimer * timer,
   if ((priv->rtx_max_retries != -1
           && timer->num_rtx_retry >= priv->rtx_max_retries)
       || (timeout > timer->rtx_base + rtx_retry_period)) {
+    GstClockTime lost_timeout;
+
     /* too many retransmission request, we now convert the timer
      * to a lost timer, leave the num_rtx_retry as it is for stats */
     timer->type = RTP_TIMER_LOST;
     timeout = timer->rtx_base;
     offset = timeout_offset (jitterbuffer);
+    if (!safe_add (&lost_timeout, timer->rtx_base, offset))
+      lost_timeout = GST_CLOCK_TIME_NONE;
     GST_DEBUG_OBJECT (jitterbuffer, "reschedule #%i as LOST timer for %"
-        GST_TIME_FORMAT, timer->seqnum,
-        GST_TIME_ARGS (timer->rtx_base + offset));
+        GST_TIME_FORMAT, timer->seqnum, GST_TIME_ARGS (lost_timeout));
   }
   rtp_timer_queue_update_timer (priv->timers, timer, timer->seqnum,
       timeout, 0, offset, FALSE);

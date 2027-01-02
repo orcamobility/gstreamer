@@ -555,6 +555,49 @@ rtp_timer_queue_remove_all (RtpTimerQueue * queue)
   rtp_timer_queue_remove_until (queue, GST_CLOCK_TIME_NONE);
 }
 
+static void
+rtp_timer_set_timeout (RtpTimer * timer, GstClockTime timeout,
+    GstClockTime delay, GstClockTimeDiff offset)
+{
+  if (!GST_CLOCK_TIME_IS_VALID (timeout)) {
+    timer->timeout = GST_CLOCK_TIME_NONE;
+    timer->offset = 0;
+    return;
+  }
+
+  /* Add unsigned delay, guarding against overflow or hitting GST_CLOCK_TIME_NONE */
+  if (delay >= GST_CLOCK_TIME_NONE - timeout) {
+    timer->timeout = GST_CLOCK_TIME_NONE;
+    timer->offset = 0;
+    return;
+  }
+  timeout += delay;
+
+  /* Apply signed offset without underflow or overflow */
+  if (offset >= 0) {
+    guint64 uoff = (guint64) offset;
+
+    if (uoff >= GST_CLOCK_TIME_NONE - timeout) {
+      timer->timeout = GST_CLOCK_TIME_NONE;
+      timer->offset = 0;
+      return;
+    }
+    timer->timeout = timeout + uoff;
+  } else {
+    /* Compute |offset| without signed overflow on G_MININT64 */
+    guint64 uoff = (guint64) (-(offset + 1)) + 1;
+
+    if (timeout < uoff) {
+      timer->timeout = GST_CLOCK_TIME_NONE;
+      timer->offset = 0;
+      return;
+    }
+    timer->timeout = timeout - uoff;
+  }
+
+  timer->offset = offset;
+}
+
 /**
  * rtp_timer_queue_set_timer:
  * @queue: the #RtpTimerQueue
@@ -593,13 +636,7 @@ rtp_timer_queue_set_timer (RtpTimerQueue * queue, RtpTimerType type,
 
   timer->type = type;
   timer->seqnum = seqnum;
-
-  if (timeout == -1)
-    timer->timeout = -1;
-  else
-    timer->timeout = timeout + delay + offset;
-
-  timer->offset = offset;
+  rtp_timer_set_timeout (timer, timeout, delay, offset);
   timer->duration = duration;
 
   if (timer->queued)
@@ -717,13 +754,8 @@ rtp_timer_queue_update_timer (RtpTimerQueue * queue, RtpTimer * timer,
     }
   }
 
-  if (timeout == -1)
-    timer->timeout = -1;
-  else
-    timer->timeout = timeout + delay + offset;
-
   timer->seqnum = seqnum;
-  timer->offset = offset;
+  rtp_timer_set_timeout (timer, timeout, delay, offset);
 
   if (timer->queued)
     rtp_timer_queue_reschedule (queue, timer);
